@@ -113,7 +113,16 @@ from image_preprocess import normalize_class_preprocess_map, normalize_manual_ro
 from ocr_dataset import BACKGROUND_CLASS_NAME, DEFAULT_EMNIST_SPLIT, EMNIST_SPLITS
 from ocr_preprocess import GLYPH_SIZE
 from serial_device import list_serial_ports
-from record_controller import RecordController, SessionConfig, make_hold_button_html
+from record_controller import (
+    IMPORT_MAX_BYTES,
+    IMPORT_MAX_FILES,
+    RecordController,
+    SessionConfig,
+    _fs_path_allowed,
+    _load_global_settings,
+    make_hold_button_html,
+    pre_scan_import_tree,
+)
 
 
 APP_NAME = "TFLiteTraining"
@@ -721,6 +730,48 @@ def _read_uploaded_images(uploaded_files) -> List[Tuple[str, bytes]]:
     return out
 
 
+def _guard_import_folder(raw_path: str) -> Optional[Path]:
+    """Validate a free-text import folder before any filesystem work."""
+    text = str(raw_path or "").strip()
+    if not text:
+        st.error("Choose a folder first.")
+        return None
+    try:
+        literal = Path(os.path.expanduser(text))
+        if literal.is_symlink():
+            st.error("Symlinked folders cannot be imported. Please choose the real folder.")
+            return None
+        p = literal.resolve()
+    except Exception:
+        st.error("Path does not exist or is not a folder.")
+        return None
+    if not p.exists() or not p.is_dir():
+        st.error("Path does not exist or is not a folder.")
+        return None
+    if not _fs_path_allowed(p):
+        st.error("System folders cannot be used. Please select a folder inside your Home, Projects, or external drive directory.")
+        return None
+    return p
+
+
+def _import_quota(p: Path, state_key: str) -> Dict[str, object]:
+    """Cache a symlink-free pre-scan; returns file_count/total_bytes/hard_limit."""
+    cached = st.session_state.get(state_key)
+    try:
+        stamp = f"{p}|{p.stat().st_mtime_ns}"
+    except Exception:
+        stamp = str(p)
+    if isinstance(cached, dict) and cached.get("stamp") == stamp:
+        return cached
+    stats = pre_scan_import_tree(
+        p,
+        show_hidden=bool(_load_global_settings().get("show_hidden_files")),
+    )
+    stats["stamp"] = stamp
+    st.session_state[state_key] = stats
+    return stats
+
+
 def _render_import_panel() -> None:
     st.subheader("Import images")
     method = st.radio("Import method", ["ZIP file", "Multiple images", "Local folder path"], horizontal=True)
@@ -760,13 +811,40 @@ def _render_import_panel() -> None:
                     st.session_state.local_import_path = picked
                     st.rerun()
 
-        if st.button("Load folder", type="primary"):
-            path_str = st.session_state.local_import_path
-            p = Path(path_str).expanduser()
-            if not p.exists() or not p.is_dir():
-                st.error("Path does not exist or is not a folder.")
+        quota: Optional[Dict[str, object]] = None
+        try:
+            candidate = Path(os.path.expanduser(str(path_str or "").strip()))
+            if candidate.is_dir() and _fs_path_allowed(candidate.resolve()):
+                quota = _import_quota(candidate.resolve(), "tm_import_quota_local")
+        except Exception:
+            quota = None
+        hard_blocked = bool(quota and quota.get("hard_limit"))
+        needs_confirm = bool(
+            quota
+            and (
+                int(quota.get("file_count") or 0) > IMPORT_MAX_FILES
+                or int(quota.get("total_bytes") or 0) > IMPORT_MAX_BYTES
+            )
+        )
+        confirmed = True
+        if hard_blocked:
+            st.error("This folder is too large to import (over 50,000 files or 10 GB). Please choose a smaller folder.")
+        elif needs_confirm:
+            size_gb = int(quota.get("total_bytes") or 0) / float(1024 ** 3)
+            st.warning(
+                f"Large Folder Warning: This folder contains {int(quota.get('file_count') or 0)} "
+                f"files ({size_gb:.2f} GB). Continue importing?"
+            )
+            confirmed = st.checkbox("Yes, import this large folder", key="tm_import_confirm_local")
+
+        if st.button("Load folder", type="primary", disabled=(hard_blocked or (needs_confirm and not confirmed))):
+            p = _guard_import_folder(st.session_state.local_import_path)
+            if p is None:
                 return
-            st.session_state.imported = infer_imported_data(p)
+            st.session_state.imported = infer_imported_data(
+                p,
+                show_hidden=bool(_load_global_settings().get("show_hidden_files")),
+            )
             st.session_state.assignments = {}
             st.session_state.class_rename = {}
 
@@ -21117,13 +21195,46 @@ def _render_classified_import_page() -> None:
                 st.rerun()
 
     path_value = str(st.session_state.local_import_path or "").strip()
-    if st.button("Load folder", type="primary", key="tm_read_classified_dir", disabled=(not path_value), use_container_width=True):
-        p = Path(path_value).expanduser()
-        if not p.exists() or not p.is_dir():
-            st.error("Path does not exist or is not a folder.")
+    quota: Optional[Dict[str, object]] = None
+    try:
+        candidate = Path(os.path.expanduser(path_value)) if path_value else None
+        if candidate is not None and candidate.is_dir() and _fs_path_allowed(candidate.resolve()):
+            quota = _import_quota(candidate.resolve(), "tm_import_quota_classified")
+    except Exception:
+        quota = None
+    hard_blocked = bool(quota and quota.get("hard_limit"))
+    needs_confirm = bool(
+        quota
+        and (
+            int(quota.get("file_count") or 0) > IMPORT_MAX_FILES
+            or int(quota.get("total_bytes") or 0) > IMPORT_MAX_BYTES
+        )
+    )
+    confirmed = True
+    if hard_blocked:
+        st.error("This folder is too large to import (over 50,000 files or 10 GB). Please choose a smaller folder.")
+    elif needs_confirm:
+        size_gb = int(quota.get("total_bytes") or 0) / float(1024 ** 3)
+        st.warning(
+            f"Large Folder Warning: This folder contains {int(quota.get('file_count') or 0)} "
+            f"files ({size_gb:.2f} GB). Continue importing?"
+        )
+        confirmed = st.checkbox("Yes, import this large folder", key="tm_import_confirm_classified")
+    if st.button(
+        "Load folder",
+        type="primary",
+        key="tm_read_classified_dir",
+        disabled=(not path_value or hard_blocked or (needs_confirm and not confirmed)),
+        use_container_width=True,
+    ):
+        p = _guard_import_folder(path_value)
+        if p is None:
             st.session_state.imported = None
         else:
-            imported = infer_imported_data(p)
+            imported = infer_imported_data(
+                p,
+                show_hidden=bool(_load_global_settings().get("show_hidden_files")),
+            )
             if not imported.class_to_images:
                 st.error("No dataset detected. Put images under label folders, or use train|val|test/label/image.")
                 st.session_state.imported = None

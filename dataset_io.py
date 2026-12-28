@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -174,12 +176,13 @@ def app_data_dir() -> Path:
         try:
             (candidate / "workspace").mkdir(parents=True, exist_ok=True)
             (candidate / "datasets").mkdir(parents=True, exist_ok=True)
-            probe_dir = candidate / "workspace" / "_probe_dir"
-            probe_dir.mkdir(parents=True, exist_ok=True)
-            probe = probe_dir / ".write_test"
+            # A UNIQUE probe file: the old shared `workspace/_probe_dir`
+            # raced whenever two request threads (or the startup GC) resolved
+            # app_data_dir() at once, and a lost race made the resolver fall
+            # through to the developer's real profile.
+            probe = candidate / f".write_test_{os.getpid()}_{uuid.uuid4().hex}"
             probe.write_text("ok", encoding="utf-8")
             probe.unlink(missing_ok=True)
-            probe_dir.rmdir()
             return candidate
         except Exception as e:
             last_err = e
@@ -195,20 +198,241 @@ class ImportedData:
     class_to_images: Dict[str, List[Path]]
 
 
+# ── Import safety: symlinks, hidden/system junk, quotas ─────────────────
+# A classified folder is untrusted input.  These helpers are the single
+# gatekeeper for every scan/copy in this module: no symlink is ever followed,
+# OS junk never counts as a sample, and runaway trees are measured before a
+# byte is copied.
+_SYSTEM_JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
+_SYSTEM_JUNK_DIRS = {"__macosx"}
+
+# Soft quota: above either limit the caller must ask for explicit consent.
+IMPORT_MAX_FILES = 5000
+IMPORT_MAX_BYTES = 2 * 1024 ** 3  # 2 GB
+# Hard ceiling: abort the scan immediately, without walking the whole tree.
+IMPORT_HARD_MAX_FILES = 50000
+IMPORT_HARD_MAX_BYTES = 10 * 1024 ** 3  # 10 GB
+
+
+def _is_junk_name(name: str) -> bool:
+    return str(name or "").strip().lower() in _SYSTEM_JUNK_NAMES
+
+
+def _visible_dir(name: str, show_hidden: bool) -> bool:
+    low = str(name or "").strip().lower()
+    if low in _SYSTEM_JUNK_DIRS:
+        return False
+    # `.tmproj` is a file, never a directory; dot-directories are hidden.
+    return bool(show_hidden) or not str(name).startswith(".")
+
+
+def is_image_file(path: Path, show_hidden: bool = False) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+    except OSError:
+        return False
+    name = path.name
+    if _is_junk_name(name):
+        return False
+    if not show_hidden and name.startswith("."):
+        return False
+    return path.suffix.lower() in IMAGE_EXTS
+
+
+def _iter_walk_files(root_dir: Path, show_hidden: bool = False):
+    """Yield files with followlinks=False and hidden/symlink pruning applied."""
+    root = Path(root_dir)
+    try:
+        if root.is_symlink():
+            return
+    except OSError:
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        keep: List[str] = []
+        for name in dirnames:
+            child = base / name
+            try:
+                if child.is_symlink():
+                    continue
+            except OSError:
+                continue
+            if _visible_dir(name, show_hidden):
+                keep.append(name)
+        dirnames[:] = sorted(keep)
+        for name in filenames:
+            yield base / name
+
+
+def _iter_image_files(root_dir: Path, show_hidden: bool = False) -> List[Path]:
+    return sorted(
+        p for p in _iter_walk_files(root_dir, show_hidden)
+        if is_image_file(p, show_hidden)
+    )
+
+
+def scan_images(root_dir: Path, show_hidden: bool = False) -> List[Path]:
+    if not Path(root_dir).is_dir():
+        return []
+    return _iter_image_files(root_dir, show_hidden)
+
+
+def pre_scan_import_tree(root_dir: Path, show_hidden: bool = False) -> Dict[str, object]:
+    """Measure an import source before copying anything.
+
+    Counts eligible image files and their bytes (the soft 5,000 / 2 GB quota),
+    while hard-aborting at 50,000 files or 10 GB scanned so a runaway tree
+    (a symlinked system root, an Xcode cache) fails in milliseconds.
+    """
+    root = Path(root_dir)
+    file_count = 0
+    total_bytes = 0
+    image_bytes = 0
+    scanned = 0
+    try:
+        if root.is_symlink():
+            return {"file_count": 0, "total_bytes": 0, "truncated": False, "hard_limit": True}
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = sorted(
+                name for name in dirnames
+                if not (base / name).is_symlink() and _visible_dir(name, show_hidden)
+            )
+            for name in filenames:
+                scanned += 1
+                candidate = base / name
+                try:
+                    if candidate.is_symlink():
+                        continue
+                    size = candidate.stat().st_size
+                except OSError:
+                    continue
+                total_bytes += int(size)
+                if is_image_file(candidate, show_hidden):
+                    file_count += 1
+                    image_bytes += int(size)
+                if scanned >= IMPORT_HARD_MAX_FILES or total_bytes >= IMPORT_HARD_MAX_BYTES:
+                    return {
+                        "file_count": int(file_count),
+                        "total_bytes": int(image_bytes),
+                        "truncated": True,
+                        "hard_limit": True,
+                    }
+    except OSError:
+        pass
+    return {
+        "file_count": int(file_count),
+        "total_bytes": int(image_bytes),
+        "truncated": False,
+        "hard_limit": False,
+    }
+
+
+def _fs_safe_rmtree(path: Path) -> None:
+    """Remove a tree even when files were written read-only.
+
+    `shutil.rmtree` alone leaves `Errno 66: Directory not empty` behind on
+    chmod-000 leftovers; fixing the mode before each unlink makes cleanup
+    deterministic. Never follows symlinks (they are unlinked, not traversed).
+    """
+    target = Path(path)
+    if not target.exists() and not target.is_symlink():
+        return
+
+    def _on_error(func, failed_path, _exc_info=None):
+        try:
+            os.chmod(failed_path, 0o700)
+        except Exception:
+            pass
+        try:
+            func(failed_path)
+        except Exception:
+            pass
+
+    try:
+        if hasattr(shutil, "rmtree") and os.name != "nt" and hasattr(os, "chmod"):
+            shutil.rmtree(target, onerror=_on_error)
+        else:
+            shutil.rmtree(target, ignore_errors=True)
+    except Exception:
+        shutil.rmtree(target, ignore_errors=True)
+
+
 def ensure_empty_dir(dir_path: Path) -> None:
-    if dir_path.exists():
-        shutil.rmtree(dir_path)
+    dir_path = Path(dir_path)
+    if dir_path.exists() or dir_path.is_symlink():
+        _fs_safe_rmtree(dir_path)
     dir_path.mkdir(parents=True, exist_ok=True)
 
 
-def is_image_file(path: Path) -> bool:
-    return path.is_file() and path.suffix.lower() in IMAGE_EXTS
+def _staging_sibling(dest_dir: Path) -> Path:
+    dest = Path(dest_dir)
+    return dest.parent / f"import.tmp-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
 
 
-def scan_images(root_dir: Path) -> List[Path]:
-    if not root_dir.exists():
-        return []
-    return sorted([p for p in root_dir.rglob("*") if is_image_file(p)])
+def _atomic_replace_dir(staging: Path, dest_dir: Path) -> None:
+    """Swap a fully built staging tree into place with os.replace().
+
+    The previous destination (if any) is moved aside first and restored if the
+    swap fails, then deleted with the permission-fixing cleanup.
+    """
+    staging = Path(staging)
+    dest = Path(dest_dir)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    backup: Optional[Path] = None
+    if dest.exists() or dest.is_symlink():
+        backup = dest.parent / f"{dest.name}.old-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+        os.replace(dest, backup)
+    try:
+        os.replace(staging, dest)
+    except Exception:
+        if backup is not None and not dest.exists():
+            try:
+                os.replace(backup, dest)
+            except Exception:
+                pass
+        raise
+    if backup is not None:
+        _fs_safe_rmtree(backup)
+
+
+def _prune_system_junk(root: Path) -> None:
+    """Drop OS archive junk that must never reach a dataset or workspace."""
+    base_root = Path(root)
+    for dirpath, dirnames, filenames in os.walk(base_root, followlinks=False):
+        base = Path(dirpath)
+        junk_dirs = [name for name in dirnames if name.strip().lower() in _SYSTEM_JUNK_DIRS]
+        for name in junk_dirs:
+            _fs_safe_rmtree(base / name)
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if name not in junk_dirs and not (base / name).is_symlink()
+        )
+        for name in filenames:
+            hidden = name.startswith(".") and not name.lower().endswith(".tmproj")
+            if _is_junk_name(name) or hidden:
+                try:
+                    (base / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _materialize_table(dest_dir: Path, writer) -> Path:
+    """Build `dest_dir` in a transactional sibling, then swap it in."""
+    dest = Path(dest_dir)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = _staging_sibling(dest)
+    _fs_safe_rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=False)
+    try:
+        writer(staging)
+        _prune_system_junk(staging)
+        _atomic_replace_dir(staging, dest)
+    except Exception:
+        _fs_safe_rmtree(staging)
+        raise
+    return dest
 
 
 def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
@@ -226,57 +450,81 @@ def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
 
 
 def materialize_zip_file(zip_path: Path, dest_dir: Path) -> Path:
+    zip_path = Path(zip_path)
     if not zip_path.exists():
         raise FileNotFoundError(str(zip_path))
-    ensure_empty_dir(dest_dir)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        _safe_extract_zip(zf, dest_dir)
-    return dest_dir
+
+    def _write(staging: Path) -> None:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            _safe_extract_zip(zf, staging)
+
+    return _materialize_table(Path(dest_dir), _write)
 
 
 def materialize_zip_bytes(zip_bytes: bytes, dest_dir: Path) -> Path:
-    ensure_empty_dir(dest_dir)
-    with zipfile.ZipFile(Path(dest_dir) / "__upload__.zip", "w") as _:
-        pass
-    zip_file_path = dest_dir / "__upload__.zip"
-    zip_file_path.write_bytes(zip_bytes)
-    with zipfile.ZipFile(zip_file_path, "r") as zf:
-        _safe_extract_zip(zf, dest_dir)
-    zip_file_path.unlink(missing_ok=True)
-    return dest_dir
+    def _write(staging: Path) -> None:
+        zip_file_path = staging / "__upload__.zip"
+        zip_file_path.write_bytes(zip_bytes)
+        try:
+            with zipfile.ZipFile(zip_file_path, "r") as zf:
+                _safe_extract_zip(zf, staging)
+        finally:
+            zip_file_path.unlink(missing_ok=True)
+
+    return _materialize_table(Path(dest_dir), _write)
 
 
 def materialize_files(files: Sequence[Tuple[str, bytes]], dest_dir: Path) -> Path:
-    ensure_empty_dir(dest_dir)
-    for name, data in files:
-        safe_name = Path(name).name
-        (dest_dir / safe_name).write_bytes(data)
-    return dest_dir
+    def _write(staging: Path) -> None:
+        for name, data in files:
+            safe_name = Path(str(name)).name
+            if not safe_name or safe_name in {".", ".."}:
+                continue
+            (staging / safe_name).write_bytes(data)
+
+    return _materialize_table(Path(dest_dir), _write)
 
 
-def _infer_class_to_images_by_subdirs(root_dir: Path) -> Dict[str, List[Path]]:
+def _infer_class_to_images_by_subdirs(root_dir: Path, *, show_hidden: bool = False) -> Dict[str, List[Path]]:
     class_to_images: Dict[str, List[Path]] = {}
-    if not root_dir.exists():
+    root_dir = Path(root_dir)
+    if not root_dir.is_dir():
         return class_to_images
-    for child in sorted([p for p in root_dir.iterdir() if p.is_dir()]):
-        imgs = sorted([p for p in child.rglob("*") if is_image_file(p)])
+    for child in sorted(root_dir.iterdir()):
+        try:
+            if child.is_symlink() or not child.is_dir() or not _visible_dir(child.name, show_hidden):
+                continue
+        except OSError:
+            continue
+        imgs = _iter_image_files(child, show_hidden)
         if imgs:
             class_to_images[child.name] = imgs
     return class_to_images
 
 
-def _infer_class_to_images_by_split_dirs(root_dir: Path) -> Dict[str, List[Path]]:
+def _infer_class_to_images_by_split_dirs(root_dir: Path, *, show_hidden: bool = False) -> Dict[str, List[Path]]:
     class_to_images: Dict[str, List[Path]] = {}
-    if not root_dir.exists():
+    root_dir = Path(root_dir)
+    if not root_dir.is_dir():
         return class_to_images
 
-    split_dirs = [
-        p for p in sorted(root_dir.iterdir())
-        if p.is_dir() and p.name.strip().lower() in COMMON_SPLIT_NAMES
-    ]
+    split_dirs = []
+    for p in sorted(root_dir.iterdir()):
+        try:
+            if p.is_symlink() or not p.is_dir():
+                continue
+        except OSError:
+            continue
+        if p.name.strip().lower() in COMMON_SPLIT_NAMES and _visible_dir(p.name, show_hidden):
+            split_dirs.append(p)
     for split_dir in split_dirs:
-        for child in sorted([p for p in split_dir.iterdir() if p.is_dir()]):
-            imgs = sorted([p for p in child.rglob("*") if is_image_file(p)])
+        for child in sorted(split_dir.iterdir()):
+            try:
+                if child.is_symlink() or not child.is_dir() or not _visible_dir(child.name, show_hidden):
+                    continue
+            except OSError:
+                continue
+            imgs = _iter_image_files(child, show_hidden)
             if not imgs:
                 continue
             existing = class_to_images.setdefault(child.name, [])
@@ -285,37 +533,47 @@ def _infer_class_to_images_by_split_dirs(root_dir: Path) -> Dict[str, List[Path]
     return {name: sorted(images) for name, images in class_to_images.items() if images}
 
 
-def _infer_class_to_images_by_nested_split_dirs(root_dir: Path) -> Dict[str, List[Path]]:
+def _infer_class_to_images_by_nested_split_dirs(root_dir: Path, *, show_hidden: bool = False) -> Dict[str, List[Path]]:
     class_to_images: Dict[str, List[Path]] = {}
-    if not root_dir.exists():
+    root_dir = Path(root_dir)
+    if not root_dir.is_dir():
         return class_to_images
 
-    for child in sorted([p for p in root_dir.rglob("*") if p.is_dir()]):
-        parent_name = child.parent.name.strip().lower()
-        if parent_name not in COMMON_SPLIT_NAMES:
+    for dirpath, dirnames, _filenames in os.walk(root_dir, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if not (base / name).is_symlink() and _visible_dir(name, show_hidden)
+        )
+        if base.parent.name.strip().lower() not in COMMON_SPLIT_NAMES:
             continue
-        imgs = sorted([p for p in child.rglob("*") if is_image_file(p)])
+        if not _visible_dir(base.name, show_hidden):
+            continue
+        imgs = _iter_image_files(base, show_hidden)
         if not imgs:
             continue
-        existing = class_to_images.setdefault(child.name, [])
+        existing = class_to_images.setdefault(base.name, [])
         existing.extend(imgs)
 
     return {name: sorted(images) for name, images in class_to_images.items() if images}
 
 
-def infer_imported_data(root_dir: Path) -> ImportedData:
-    root_dir = root_dir.resolve()
-    all_images = scan_images(root_dir)
-    class_to_images = _infer_class_to_images_by_subdirs(root_dir)
+def infer_imported_data(root_dir: Path, *, show_hidden: bool = False) -> ImportedData:
+    root_dir = Path(root_dir).resolve()
+    all_images = scan_images(root_dir, show_hidden)
+    class_to_images = _infer_class_to_images_by_subdirs(root_dir, show_hidden=show_hidden)
     if len(class_to_images) < 2:
-        split_class_map = _infer_class_to_images_by_split_dirs(root_dir)
+        split_class_map = _infer_class_to_images_by_split_dirs(root_dir, show_hidden=show_hidden)
         if len(split_class_map) >= 2:
             class_to_images = split_class_map
     if len(class_to_images) < 2:
-        nested_split_map = _infer_class_to_images_by_nested_split_dirs(root_dir)
+        nested_split_map = _infer_class_to_images_by_nested_split_dirs(root_dir, show_hidden=show_hidden)
         if len(nested_split_map) >= 2:
             class_to_images = nested_split_map
-    root_level_images = sorted([p for p in root_dir.iterdir() if is_image_file(p)])
+    root_level_images = sorted([
+        p for p in root_dir.iterdir()
+        if is_image_file(p, show_hidden)
+    ])
     classified = bool(class_to_images) and len(root_level_images) == 0
     if classified:
         images: List[Path] = []
@@ -355,21 +613,32 @@ def export_classified_dataset(
     class_rename: Optional[Dict[str, str]],
     out_dir: Path,
 ) -> Path:
-    ensure_empty_dir(out_dir)
-    labels: List[str] = []
-    for class_name, images in class_to_images.items():
-        new_name = class_rename.get(class_name, class_name) if class_rename else class_name
-        new_name = sanitize_class_name(new_name)
-        if new_name in labels:
-            raise ValueError(f"Duplicated class name after rename: {new_name}")
-        labels.append(new_name)
-        target_class_dir = out_dir / new_name
-        target_class_dir.mkdir(parents=True, exist_ok=True)
-        for i, src in enumerate(images):
-            dst = target_class_dir / f"{i:06d}{src.suffix.lower()}"
-            shutil.copy2(src, dst)
-    export_labels(labels, out_dir)
-    return out_dir
+    dest = Path(out_dir)
+
+    def _write(staging: Path) -> None:
+        labels: List[str] = []
+        for class_name, images in class_to_images.items():
+            new_name = class_rename.get(class_name, class_name) if class_rename else class_name
+            new_name = sanitize_class_name(new_name)
+            if new_name in labels:
+                raise ValueError(f"Duplicated class name after rename: {new_name}")
+            labels.append(new_name)
+            target_class_dir = staging / new_name
+            target_class_dir.mkdir(parents=True, exist_ok=True)
+            written = 0
+            for src in images:
+                src = Path(src)
+                try:
+                    if src.is_symlink() or not src.is_file():
+                        continue
+                except OSError:
+                    continue
+                dst = target_class_dir / f"{written:06d}{src.suffix.lower()}"
+                shutil.copy2(src, dst)
+                written += 1
+        export_labels(labels, staging)
+
+    return _materialize_table(dest, _write)
 
 
 def export_from_assignments(
@@ -380,7 +649,6 @@ def export_from_assignments(
 ) -> Path:
     if len(images) != len(assignments):
         raise ValueError("images and assignments length mismatch")
-    ensure_empty_dir(out_dir)
 
     class_names: List[str] = []
     for a in assignments:
@@ -393,25 +661,35 @@ def export_from_assignments(
     if not class_names:
         raise ValueError("No class names provided")
 
-    for class_name in class_names:
-        (out_dir / class_name).mkdir(parents=True, exist_ok=True)
+    dest = Path(out_dir)
 
-    per_class_idx: Dict[str, int] = {c: 0 for c in class_names}
-    for src, a in zip(images, assignments):
-        if a is None:
-            if require_all_assigned:
-                raise ValueError("Found unassigned image")
-            continue
-        class_name = sanitize_class_name(a)
-        if class_name not in per_class_idx:
-            raise ValueError(f"Unknown class: {class_name}")
-        idx = per_class_idx[class_name]
-        per_class_idx[class_name] = idx + 1
-        dst = out_dir / class_name / f"{idx:06d}{src.suffix.lower()}"
-        shutil.copy2(src, dst)
+    def _write(staging: Path) -> None:
+        for class_name in class_names:
+            (staging / class_name).mkdir(parents=True, exist_ok=True)
 
-    export_labels(class_names, out_dir)
-    return out_dir
+        per_class_idx: Dict[str, int] = {c: 0 for c in class_names}
+        for src, a in zip(images, assignments):
+            if a is None:
+                if require_all_assigned:
+                    raise ValueError("Found unassigned image")
+                continue
+            class_name = sanitize_class_name(a)
+            if class_name not in per_class_idx:
+                raise ValueError(f"Unknown class: {class_name}")
+            src = Path(src)
+            try:
+                if src.is_symlink() or not src.is_file():
+                    continue
+            except OSError:
+                continue
+            idx = per_class_idx[class_name]
+            per_class_idx[class_name] = idx + 1
+            dst = staging / class_name / f"{idx:06d}{src.suffix.lower()}"
+            shutil.copy2(src, dst)
+
+        export_labels(class_names, staging)
+
+    return _materialize_table(dest, _write)
 
 
 def new_output_dir(base_dir: Path, prefix: str = "dataset") -> Path:

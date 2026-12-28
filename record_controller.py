@@ -79,10 +79,13 @@ from dataset_io import (
     PROJECT_TYPE_IMAGE,
     PROJECT_TYPE_OCR,
     PROJECT_TYPE_SIGN_OCR,
+    IMPORT_MAX_BYTES,
+    IMPORT_MAX_FILES,
     app_data_dir,
     infer_imported_data,
     is_glyph_project,
     default_img_size,
+    pre_scan_import_tree,
     project_header,
     read_project_header,
     sanitize_class_name,
@@ -685,20 +688,47 @@ def _fs_expand_path(raw: Any) -> Optional[Path]:
         return path
 
 
+def _fs_literal_path(raw: Any) -> Optional[Path]:
+    """The user-supplied path WITHOUT resolving symlinks.
+
+    Used only to reject a symlink at the entry point before any scan; the
+    resolved spelling still comes from _fs_expand_path.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    text = unquote(text)
+    try:
+        path = Path(os.path.expanduser(text))
+    except Exception:
+        return None
+    if not path.is_absolute():
+        try:
+            path = Path.cwd() / path
+        except Exception:
+            return None
+    return path
+
+
+def _fs_show_hidden_files() -> bool:
+    try:
+        return bool(_load_global_settings().get("show_hidden_files"))
+    except Exception:
+        return False
+
+
 def _fs_allowed_roots() -> List[Path]:
     roots: List[Path] = []
-    try:
-        roots.append(Path(app_data_dir()).resolve())
-    except Exception:
-        pass
+    app_data_root = _fs_resolved_app_data()
+    if app_data_root is not None:
+        roots.append(app_data_root)
     try:
         roots.append(Path.home().resolve())
     except Exception:
         pass
-    try:
-        roots.append(Path(tempfile.gettempdir()).resolve())
-    except Exception:
-        pass
+    temp_root = _fs_resolved_temp()
+    if temp_root is not None:
+        roots.append(temp_root)
     if sys.platform == "darwin":
         try:
             roots.append(Path("/Volumes").resolve())
@@ -734,11 +764,152 @@ def _fs_allowed_roots() -> List[Path]:
     return out
 
 
+_FS_DENIED_EXACT = ("/", "/Volumes")
+_FS_DENIED_PREFIXES = (
+    "/System",
+    "/Library",
+    "/Applications",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/private",
+    "/etc",
+    "/var",
+    "/dev",
+    "/cores",
+    "/proc",
+    "/sys",
+)
+
+
+# Resolving app_data_dir() performs mkdir/write probes; a path guard runs
+# once per directory entry, so the carve-out is cached per env override.
+_FS_APPDATA_RESOLVED: Dict[str, Path] = {}
+_FS_TEMP_RESOLVED: Optional[Path] = None
+
+
+def _fs_resolved_app_data() -> Optional[Path]:
+    env_key = str(os.getenv("TFLITE_TRAINING_DATA_DIR") or "")
+    cached = _FS_APPDATA_RESOLVED.get(env_key)
+    if cached is not None:
+        return cached
+    try:
+        resolved = Path(app_data_dir()).resolve()
+    except Exception:
+        return None
+    _FS_APPDATA_RESOLVED[env_key] = resolved
+    return resolved
+
+
+def _fs_resolved_temp() -> Optional[Path]:
+    global _FS_TEMP_RESOLVED
+    if _FS_TEMP_RESOLVED is not None:
+        return _FS_TEMP_RESOLVED
+    try:
+        _FS_TEMP_RESOLVED = Path(tempfile.gettempdir()).resolve()
+    except Exception:
+        return None
+    return _FS_TEMP_RESOLVED
+
+
+def _fs_is_within(base: Optional[Path], target: Path) -> bool:
+    if base is None:
+        return False
+    try:
+        return target == base or base in target.parents
+    except Exception:
+        return False
+
+
+def _fs_path_denied(candidate: Path) -> bool:
+    """Explicit protected-path denylist, evaluated BEFORE any allowlist rule.
+
+    macOS exposes `/Volumes/Macintosh HD -> /` as a "drive"; resolving it must
+    never turn a folder choice into the filesystem root.  The app-data dir and
+    the OS temp dir are the only carve-outs inside system trees.
+    """
+    try:
+        target = candidate.resolve()
+    except Exception:
+        target = candidate
+    # Carve-outs first: the app's own data and OS temp directories.
+    if _fs_is_within(_fs_resolved_app_data(), target):
+        return False
+    if _fs_is_within(_fs_resolved_temp(), target):
+        return False
+
+    text = str(target)
+    folded = os.path.normcase(text)
+    for exact in _FS_DENIED_EXACT:
+        if folded == os.path.normcase(exact):
+            return True
+    if os.name == "nt":
+        # A drive root itself is never a legal import/export source.
+        try:
+            if target.anchor and len(target.parts) <= 1:
+                return True
+        except Exception:
+            pass
+        win_roots = [
+            os.environ.get("SystemRoot", "C:\\Windows"),
+            os.environ.get("ProgramFiles", "C:\\Program Files"),
+            os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)"),
+            os.environ.get("ProgramData", "C:\\ProgramData"),
+            "C:\\System Volume Information",
+            "C:\\$Recycle.Bin",
+        ]
+        for root in win_roots:
+            if not root:
+                continue
+            low_root = os.path.normcase(str(root).rstrip("\\/"))
+            low_text = os.path.normcase(text)
+            if low_text == low_root or low_text.startswith(low_root + os.sep):
+                return True
+    for prefix in _FS_DENIED_PREFIXES:
+        low_prefix = os.path.normcase(prefix)
+        if folded == low_prefix or folded.startswith(low_prefix + os.sep):
+            return True
+    if os.name != "nt" and folded.startswith(os.path.normcase("/Volumes") + os.sep):
+        # `/Volumes/<Name>/...` is allowed only when it resolves to itself —
+        # never back to `/`, a protected system tree, or outside its volume.
+        if folded == os.path.normcase("/Volumes"):
+            return True
+        rest = text[len("/Volumes/"):] if text.startswith("/Volumes/") else ""
+        volume_name = rest.split(os.sep, 1)[0] if rest else ""
+        if not volume_name:
+            return True
+        volume = Path("/Volumes") / volume_name
+        try:
+            resolved_volume = volume.resolve()
+        except Exception:
+            resolved_volume = volume
+        if str(resolved_volume) == "/":
+            return True
+        if not _fs_is_within(resolved_volume, target):
+            return True
+        low_volume = os.path.normcase(str(resolved_volume))
+        for prefix in _FS_DENIED_PREFIXES:
+            low_prefix = os.path.normcase(prefix)
+            if low_volume == low_prefix or low_volume.startswith(low_prefix + os.sep):
+                return True
+    return False
+
+
 def _fs_path_allowed(path: Path, *, allow_missing_parent: bool = False, roots: Optional[List[Path]] = None) -> bool:
     try:
         candidate = path.resolve()
     except Exception:
         candidate = path
+    # The explicit denylist is authoritative and is checked first.
+    if _fs_path_denied(candidate):
+        return False
+    # Isolated test profiles deliberately keep projects in the OS temp tree;
+    # that existing carve-out is the only non-allowlist path.
+    try:
+        if _allow_ephemeral_projects() and _is_ephemeral_path(candidate):
+            return True
+    except Exception:
+        pass
     allowed_roots = roots if roots is not None else _fs_allowed_roots()
     for root in allowed_roots:
         try:
@@ -750,6 +921,8 @@ def _fs_path_allowed(path: Path, *, allow_missing_parent: bool = False, roots: O
         try:
             parent = candidate.parent.resolve()
         except Exception:
+            return False
+        if _fs_path_denied(parent):
             return False
         for root in allowed_roots:
             try:
@@ -770,6 +943,10 @@ def _fs_drive_entries() -> List[Dict[str, str]]:
         except Exception:
             resolved = path
         key = str(resolved)
+        # Never expose the filesystem root (macOS `/Volumes/Macintosh HD -> /`)
+        # or a protected OS tree as a selectable drive.
+        if key == "/" or _fs_path_denied(resolved):
+            return
         if key in seen or not resolved.exists() or not resolved.is_dir():
             return
         seen.add(key)
@@ -786,8 +963,12 @@ def _fs_drive_entries() -> List[Dict[str, str]]:
     if sys.platform == "darwin":
         try:
             for child in sorted(Path("/Volumes").iterdir(), key=lambda p: p.name.lower()):
-                if child.is_dir():
-                    add(child.name, child)
+                try:
+                    if not child.is_dir() or child.is_symlink():
+                        continue
+                except Exception:
+                    continue
+                add(child.name, child)
         except Exception:
             pass
     elif os.name == "nt":
@@ -795,15 +976,145 @@ def _fs_drive_entries() -> List[Dict[str, str]]:
             drive = Path(f"{letter}:\\")
             try:
                 if drive.exists():
-                    add(f"{letter}:", drive)
+                    # Drives stay selectable for browsing; import/export
+                    # path guards still reject the drive root itself.
+                    resolved = drive.resolve()
+                    key = str(resolved)
+                    if key not in seen:
+                        seen.add(key)
+                        out.append({"name": f"{letter}:", "path": key})
             except Exception:
                 continue
-    else:
+    # Linux/other: the filesystem root is never offered as a drive.
+    return out
+
+
+def _fs_safe_rmtree(path: Path) -> None:
+    """Delete a tree without following symlinks and without Errno 66.
+
+    Read-only files (Xcode caches, extracted archives) otherwise leave the
+    parent undeletable; chmod before every unlink makes cleanup deterministic.
+    """
+    target = Path(path)
+    try:
+        if not target.exists() and not target.is_symlink():
+            return
+    except Exception:
+        return
+
+    def _on_error(func, failed_path, _exc_info=None):
         try:
-            add("Root", Path("/"))
+            os.chmod(failed_path, 0o700)
         except Exception:
             pass
-    return out
+        try:
+            func(failed_path)
+        except Exception:
+            pass
+
+    try:
+        shutil.rmtree(target, onerror=_on_error)
+    except Exception:
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def _workspace_session_has_archive(session_dir: Path) -> bool:
+    try:
+        return any(p.is_file() and p.suffix.lower() == ".tmproj" for p in session_dir.glob("*.tmproj"))
+    except Exception:
+        return True
+
+
+def _workspace_dir_has_content(directory: Path, *, limit: int = 200) -> bool:
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return False
+        for root, _dirnames, filenames in os.walk(directory, followlinks=False):
+            if filenames:
+                return True
+            limit -= 1
+            if limit <= 0:
+                return True
+    except Exception:
+        return True
+    return False
+
+
+def _workspace_gc(active_session_ids: Optional[List[str]] = None) -> Dict[str, int]:
+    """Prune orphan staging trees and apply session retention.
+
+    Runs on startup and whenever the retention setting changes.  Only the
+    app-owned `workspace/` tree is touched; user projects under projectsRoot
+    and any session containing a saved `.tmproj` are never deleted.
+    """
+    result = {"staging_removed": 0, "orphans_removed": 0, "sessions_pruned": 0}
+    try:
+        workspace = Path(app_data_dir()) / "workspace"
+        if workspace.is_symlink() or not workspace.is_dir():
+            return result
+        active = {str(sid) for sid in (active_session_ids or [])}
+        try:
+            retention = max(5, int(_load_global_settings().get("retention") or 5))
+        except Exception:
+            retention = 5
+        projects_root: Optional[Path] = None
+        try:
+            raw_root = _load_global_settings().get("projectsRoot")
+            projects_root = _fs_expand_path(raw_root) if raw_root else None
+        except Exception:
+            projects_root = None
+
+        sessions: List[Path] = []
+        for session_dir in sorted(workspace.iterdir()):
+            try:
+                if session_dir.is_symlink() or not session_dir.is_dir():
+                    continue
+            except Exception:
+                continue
+            if session_dir.name in active:
+                continue
+            if _fs_is_within(projects_root, session_dir.resolve()):
+                continue
+            # Leftover transactional staging from an interrupted import.
+            for staging in list(session_dir.glob("import.tmp-*")) + list(session_dir.glob(".tmproj_import_*")):
+                try:
+                    if staging.is_symlink() or not staging.is_dir():
+                        continue
+                    _fs_safe_rmtree(staging)
+                    result["staging_removed"] += 1
+                except Exception:
+                    continue
+            if _workspace_session_has_archive(session_dir):
+                continue
+            has_dataset = _workspace_dir_has_content(session_dir / "dataset")
+            has_runs = _workspace_dir_has_content(session_dir / "runs")
+            has_state = (session_dir / "tm_project_state.json").is_file()
+            has_import = (session_dir / "import").is_dir()
+            if has_import and not has_dataset and not has_runs and not has_state:
+                try:
+                    _fs_safe_rmtree(session_dir)
+                    result["orphans_removed"] += 1
+                    continue
+                except Exception:
+                    pass
+            sessions.append(session_dir)
+
+        def _mtime(path: Path) -> float:
+            try:
+                return float(path.stat().st_mtime)
+            except Exception:
+                return 0.0
+
+        sessions.sort(key=_mtime, reverse=True)
+        for stale in sessions[retention:]:
+            try:
+                _fs_safe_rmtree(stale)
+                result["sessions_pruned"] += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return result
 
 
 def _tmproj_zip_data(path: Path) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]], Dict[str, int]]:
@@ -1541,7 +1852,12 @@ def _fs_list_payload(path: Path, show_hidden: bool = False) -> Dict[str, Any]:
         try:
             if not _fs_path_allowed(child, roots=roots):
                 continue
-            if not show_hidden and _fs_is_hidden(child):
+            is_archive = False
+            try:
+                is_archive = child.is_file() and child.suffix.lower() == ".tmproj"
+            except OSError:
+                is_archive = False
+            if not show_hidden and not is_archive and _fs_is_hidden(child):
                 continue
         except Exception:
             continue
@@ -1618,10 +1934,20 @@ def _recent_projects_payload(limit: int = 50, show_hidden: Optional[bool] = None
     seen: set = set()
 
     def add_path(raw: Any) -> None:
+        try:
+            if Path(str(raw or "")).expanduser().is_symlink():
+                return
+        except Exception:
+            pass
         p = _canonical_path(raw)
         if p is None:
             return
         try:
+            # Isolated test profiles intentionally keep projects in the OS
+            # temp tree (TFLITE_ALLOW_TEMP_PROJECTS); that carve-out is the
+            # only case where an ephemeral path may bypass the allowlist.
+            if not (allow_temp and _is_ephemeral_path(p)) and not _fs_path_allowed(p):
+                return
             if not p.is_file() or p.suffix.lower() != ".tmproj":
                 return
             if _recent_is_backup_path(p):
@@ -1629,8 +1955,6 @@ def _recent_projects_payload(limit: int = 50, show_hidden: Optional[bool] = None
             if not allow_temp and _is_ephemeral_path(p):
                 return
             if not show_hidden and _recent_has_hidden_part(p, root=p.parent.parent):
-                return
-            if not _fs_path_allowed(p):
                 return
             key = str(p)
             if key in seen:
@@ -1643,16 +1967,20 @@ def _recent_projects_payload(limit: int = 50, show_hidden: Optional[bool] = None
     for root in roots:
         try:
             for p in root.glob("*.tmproj"):
+                if p.is_symlink():
+                    continue
                 add_path(p)
             for child in root.iterdir():
-                if not child.is_dir():
+                if child.is_symlink() or not child.is_dir():
                     continue
-                if child.name in {"dataset", "exports", "backup", ".git"}:
+                if child.name in {"dataset", "exports", "backup", ".git", "__MACOSX"}:
                     continue
                 if not show_hidden and child.name.startswith("."):
                     continue
                 found = False
                 for p in child.glob("*.tmproj"):
+                    if p.is_symlink():
+                        continue
                     add_path(p)
                     found = True
                 if not found and (
@@ -1887,6 +2215,18 @@ class RecordController:
         # Optional window-mode hook installed by desktop_launcher.  The HTTP
         # fallback resizes the frameless window when the JS bridge is late.
         self._window_mode_handler: Optional[Any] = None
+        # Startup garbage collection: purge interrupted import staging and
+        # apply retention to inactive legacy session workspaces.  Off the
+        # main thread so app launch never waits on a cold disk.
+        try:
+            threading.Thread(
+                target=_workspace_gc,
+                kwargs={"active_session_ids": []},
+                daemon=True,
+                name="workspace-gc",
+            ).start()
+        except Exception:
+            pass
 
     def set_quit_handler(self, handler: Any) -> None:
         self._quit_handler = handler
@@ -2255,15 +2595,79 @@ class RecordController:
         folder = (parent / name).resolve()
         if folder.exists() and any(folder.iterdir()):
             return {"ok": "0", "error": "A project folder already exists there.", "status": 409}
-        dataset_root = folder / "dataset"
+        # Build the whole project in a transactional sibling and swap it in
+        # only after the archive is valid — a failed create leaves no
+        # half-written project folder behind.
+        staging = (parent / f"import.tmp-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}").resolve()
+        dataset_stage = staging / "dataset"
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            dataset_root.mkdir(parents=True, exist_ok=True)
-            (folder / "exports").mkdir(exist_ok=True)
-            (folder / "backup").mkdir(exist_ok=True)
+            staging.mkdir(parents=True, exist_ok=False)
+            dataset_stage.mkdir()
+            (staging / "exports").mkdir()
+            (staging / "backup").mkdir()
         except Exception as e:
+            _fs_safe_rmtree(staging)
             return {"ok": "0", "error": f"Unable to create project folder: {e}", "status": 400}
         img_size = 160 if project_type == PROJECT_TYPE_IMAGE else default_img_size(project_type)
+        classes_raw = payload.get("classes")
+        classes: List[str] = []
+        if isinstance(classes_raw, list):
+            for item in classes_raw:
+                class_name = sanitize_class_name(str(item))
+                if class_name and class_name not in classes:
+                    classes.append(class_name)
+        try:
+            for class_name in classes:
+                (dataset_stage / class_name).mkdir(parents=True, exist_ok=True)
+            if classes:
+                self._classes_save(dataset_stage, classes)
+            (dataset_stage / "labels.txt").write_text("\n".join(classes) + ("\n" if classes else ""), encoding="utf-8")
+            (dataset_stage / "labels.json").write_text(json.dumps({"labels": classes}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        tmproj_stage = staging / f"{name}.tmproj"
+        manifest = {
+            **project_header(project_type),
+            "format": "tmproj",
+            "img_size": int(img_size),
+            "created_at": int(time.time()),
+            "dataset_dir": "dataset",
+            "dataset_labels_txt": "dataset/labels.txt",
+            "dataset_labels_json": "dataset/labels.json",
+            "classes_meta": "tm_classes.json" if (staging / "tm_classes.json").exists() else "",
+            "project_state": "tm_project_state.json",
+            "sample_count": 0,
+            "class_count": len(classes),
+        }
+        state = {
+            "project_type": project_type,
+            "classes": classes,
+            "counts": {name: 0 for name in classes},
+            "class_preprocess": {},
+            "sample_preprocess": {},
+            "train_cfg": {"project_type": project_type, "img_size": int(img_size)},
+        }
+        try:
+            with zipfile.ZipFile(tmproj_stage, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+                zf.writestr("tm_project_state.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+                zf.writestr("dataset/labels.txt", "\n".join(classes) + ("\n" if classes else ""))
+                zf.writestr("dataset/labels.json", json.dumps({"labels": classes}, ensure_ascii=False, indent=2) + "\n")
+        except Exception as e:
+            _fs_safe_rmtree(staging)
+            return {"ok": "0", "error": f"Unable to write project archive: {e}", "status": 400}
+        try:
+            if folder.exists():
+                if any(folder.iterdir()):
+                    _fs_safe_rmtree(staging)
+                    return {"ok": "0", "error": "A project folder already exists there.", "status": 409}
+                _fs_safe_rmtree(folder)
+            os.replace(staging, folder)
+        except Exception as e:
+            _fs_safe_rmtree(staging)
+            return {"ok": "0", "error": f"Unable to finalize project folder: {e}", "status": 400}
+        dataset_root = folder / "dataset"
+        tmproj = folder / f"{name}.tmproj"
         session_id = uuid.uuid4().hex
         cfg = SessionConfig(
             dataset_root=dataset_root,
@@ -2279,52 +2683,6 @@ class RecordController:
             project_type=project_type,
         )
         self.set_config(session_id, cfg)
-        classes_raw = payload.get("classes")
-        classes: List[str] = []
-        if isinstance(classes_raw, list):
-            for item in classes_raw:
-                class_name = sanitize_class_name(str(item))
-                if class_name and class_name not in classes:
-                    classes.append(class_name)
-        try:
-            for class_name in classes:
-                (dataset_root / class_name).mkdir(parents=True, exist_ok=True)
-            if classes:
-                self._classes_save(dataset_root, classes)
-            (dataset_root / "labels.txt").write_text("\n".join(classes) + ("\n" if classes else ""), encoding="utf-8")
-            (dataset_root / "labels.json").write_text(json.dumps({"labels": classes}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        except Exception:
-            pass
-        tmproj = folder / f"{name}.tmproj"
-        manifest = {
-            **project_header(project_type),
-            "format": "tmproj",
-            "img_size": int(img_size),
-            "created_at": int(time.time()),
-            "dataset_dir": "dataset",
-            "dataset_labels_txt": "dataset/labels.txt",
-            "dataset_labels_json": "dataset/labels.json",
-            "classes_meta": "tm_classes.json" if (folder / "tm_classes.json").exists() else "",
-            "project_state": "tm_project_state.json",
-            "sample_count": 0,
-            "class_count": len(classes),
-        }
-        state = {
-            "project_type": project_type,
-            "classes": classes,
-            "counts": {name: 0 for name in classes},
-            "class_preprocess": {},
-            "sample_preprocess": {},
-            "train_cfg": {"project_type": project_type, "img_size": int(img_size)},
-        }
-        try:
-            with zipfile.ZipFile(tmproj, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-                zf.writestr("tm_project_state.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
-                zf.writestr("dataset/labels.txt", "\n".join(classes) + ("\n" if classes else ""))
-                zf.writestr("dataset/labels.json", json.dumps({"labels": classes}, ensure_ascii=False, indent=2) + "\n")
-        except Exception as e:
-            return {"ok": "0", "error": f"Unable to write project archive: {e}", "status": 400}
         _recent_mru_touch(tmproj, folder=folder)
         project = _recent_project_entry(tmproj)
         return {"ok": "1", "session": session_id, "project": project, "folder": str(folder), "path": str(tmproj)}
@@ -2505,9 +2863,9 @@ class RecordController:
                 key = str(target)
                 if key in seen_roots:
                     return
-                if require_exists and (not target.exists() or not target.is_dir()):
+                if not _fs_path_allowed(target, allow_missing_parent=not require_exists):
                     return
-                if not _fs_path_allowed(target):
+                if require_exists and (not target.exists() or not target.is_dir()):
                     return
                 seen_roots.add(key)
                 roots.append({"name": name, "label": name, "path": key})
@@ -2606,7 +2964,12 @@ class RecordController:
                     try:
                         if not _fs_path_allowed(child, roots=roots):
                             continue
-                        if not show_hidden and _fs_is_hidden(child):
+                        is_archive = False
+                        try:
+                            is_archive = child.is_file() and child.suffix.lower() == ".tmproj"
+                        except OSError:
+                            is_archive = False
+                        if not show_hidden and not is_archive and _fs_is_hidden(child):
                             continue
                     except Exception:
                         continue
@@ -2633,7 +2996,7 @@ class RecordController:
         if path == "/fs/thumb":
             raw_path = (qs.get("path") or [""])[0]
             target = _fs_expand_path(raw_path)
-            if target is None or not target.is_file() or target.suffix.lower() not in IMAGE_EXTS or not _fs_path_allowed(target):
+            if target is None or not _fs_path_allowed(target) or not target.is_file() or target.suffix.lower() not in IMAGE_EXTS:
                 _send_bytes(req, b"not an image", "text/plain; charset=utf-8", status=404)
                 return
             try:
@@ -3680,6 +4043,18 @@ class RecordController:
             except Exception as e:
                 _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
                 return
+            # Retention is enforced as soon as it is changed.
+            try:
+                with self._lock:
+                    active_ids = list(self._configs.keys())
+                threading.Thread(
+                    target=_workspace_gc,
+                    kwargs={"active_session_ids": active_ids},
+                    daemon=True,
+                    name="workspace-gc",
+                ).start()
+            except Exception:
+                pass
             _send_json(req, {"ok": "1", "settings": settings}, cors=True)
             return
         if path == "/system/eula/accept":
@@ -3978,13 +4353,25 @@ class RecordController:
                 return
             saved = []
             errors = []
+            show_hidden = _fs_show_hidden_files()
             for raw_path in paths[:200]:
+                literal = _fs_literal_path(raw_path)
+                if literal is not None and literal.is_symlink():
+                    errors.append({"path": str(raw_path), "error": "symlinked files are skipped"})
+                    continue
                 path = _fs_expand_path(raw_path)
-                if path is None or not path.is_file() or path.suffix.lower() not in IMAGE_EXTS:
+                if path is None or not _fs_path_allowed(path):
+                    errors.append({"path": str(raw_path), "error": "path not allowed"})
+                    continue
+                if not path.is_file() or path.suffix.lower() not in IMAGE_EXTS:
                     errors.append({"path": str(raw_path), "error": "not an image file"})
                     continue
-                if not _fs_path_allowed(path):
-                    errors.append({"path": str(path), "error": "path not allowed"})
+                name = path.name
+                if name.strip().lower() in {".ds_store", "thumbs.db", "desktop.ini"}:
+                    errors.append({"path": str(path), "error": "system file skipped"})
+                    continue
+                if not show_hidden and name.startswith("."):
+                    errors.append({"path": str(path), "error": "hidden file skipped"})
                     continue
                 try:
                     img = Image.open(path)
@@ -4031,17 +4418,46 @@ class RecordController:
             return
         if path == "/import/classified":
             session_id = str(payload.get("session") or "").strip()
+            literal_folder = _fs_literal_path(payload.get("path"))
             folder = _fs_expand_path(payload.get("path"))
-            if not session_id or folder is None or not folder.is_dir() or not _fs_path_allowed(folder):
-                _send_json(req, {"ok": "0", "error": "invalid folder"}, status=400, cors=True)
+            # Allowlist first: no exists()/is_dir() on an unvetted path.
+            if not session_id or folder is None or not _fs_path_allowed(folder) or not folder.is_dir():
+                _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
+                return
+            if literal_folder is not None and literal_folder.is_symlink():
+                _send_json(req, {"ok": "0", "error": "Symlinked folders cannot be imported. Please choose the real folder."}, status=400, cors=True)
                 return
             with self._lock:
                 cfg = self._configs.get(session_id)
             if cfg is None:
                 _send_json(req, {"ok": "0", "error": "missing config"}, status=400, cors=True)
                 return
+            show_hidden = _fs_show_hidden_files()
+            # Measure BEFORE scanning/copying: runaway trees (or a symlinked
+            # system root) fail in milliseconds; 5k files / 2 GB needs consent.
+            stats = pre_scan_import_tree(folder, show_hidden=show_hidden)
+            if stats.get("hard_limit"):
+                _send_json(req, {
+                    "ok": "0",
+                    "error": "This folder is too large to import (over 50,000 files or 10 GB). Please choose a smaller folder.",
+                    "truncated": "1",
+                }, status=413, cors=True)
+                return
+            confirm_large = _is_truthy(payload.get("confirm_large"))
+            file_count = int(stats.get("file_count") or 0)
+            total_bytes = int(stats.get("total_bytes") or 0)
+            if (file_count > IMPORT_MAX_FILES or total_bytes > IMPORT_MAX_BYTES) and not confirm_large:
+                size_gb = total_bytes / float(1024 ** 3)
+                _send_json(req, {
+                    "ok": "0",
+                    "needs_confirm": "1",
+                    "file_count": file_count,
+                    "total_bytes": total_bytes,
+                    "error": f"This folder contains {file_count} files ({size_gb:.2f} GB). Continue importing?",
+                }, cors=True)
+                return
             try:
-                imported = infer_imported_data(folder)
+                imported = infer_imported_data(folder, show_hidden=show_hidden)
             except Exception as e:
                 _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
                 return
@@ -4070,27 +4486,46 @@ class RecordController:
                 except Exception:
                     for name in new_names:
                         (cfg.dataset_root / name).mkdir(parents=True, exist_ok=True)
+            # Stage every re-encoded sample first, then move it into the
+            # dataset with os.replace so a failure cannot leave partial class
+            # trees behind (and a broken import.tmp-* is sweepable by GC).
+            staging = cfg.dataset_root.parent / (
+                f"import.tmp-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+            )
             copied = 0
-            for source_name, class_name in selected.items():
-                files = imported.class_to_images.get(source_name) or []
-                for src in files:
-                    try:
-                        img = Image.open(src)
+            try:
+                staging.mkdir(parents=True, exist_ok=False)
+                staged: List[Tuple[Path, str]] = []
+                for source_name, class_name in selected.items():
+                    files = imported.class_to_images.get(source_name) or []
+                    for src in files:
                         try:
-                            img = ImageOps.exif_transpose(img)
-                            if img.mode not in {"L", "RGB"}:
-                                img = img.convert("RGB")
-                            png = _to_png_bytes(img)
-                        finally:
+                            img = Image.open(src)
                             try:
-                                img.close()
-                            except Exception:
-                                pass
-                        p = _save_png(cfg.dataset_root, class_name, png)
-                        self._cache_one_sample(cfg.dataset_root, class_name, p, img_size=int(cfg.img_size), project_type=str(cfg.project_type))
-                        copied += 1
-                    except Exception:
-                        continue
+                                img = ImageOps.exif_transpose(img)
+                                if img.mode not in {"L", "RGB"}:
+                                    img = img.convert("RGB")
+                                png = _to_png_bytes(img)
+                            finally:
+                                try:
+                                    img.close()
+                                except Exception:
+                                    pass
+                            staged.append((_save_png(staging, class_name, png), class_name))
+                        except Exception:
+                            continue
+                for staged_path, class_name in staged:
+                    dest_dir = cfg.dataset_root / sanitize_class_name(class_name)
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest = dest_dir / staged_path.name
+                    os.replace(staged_path, dest)
+                    self._cache_one_sample(cfg.dataset_root, class_name, dest, img_size=int(cfg.img_size), project_type=str(cfg.project_type))
+                    copied += 1
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": f"Import failed: {e}"}, status=400, cors=True)
+                return
+            finally:
+                _fs_safe_rmtree(staging)
             self._mark_dataset_dirty(cfg.dataset_root)
             response = {"ok": "1", "class_count": len(names), "sample_count": copied}
             try:
@@ -4696,9 +5131,9 @@ class RecordController:
             image_path = _fs_expand_path(raw_path)
             if (
                 image_path is None
+                or not _fs_path_allowed(image_path)
                 or not image_path.is_file()
                 or image_path.suffix.lower() not in IMAGE_EXTS
-                or not _fs_path_allowed(image_path)
             ):
                 _send_json(req, {"ok": "0", "error": "not an allowed image file"}, status=400, cors=True)
                 return
@@ -4990,10 +5425,14 @@ class RecordController:
             if not session_id or not export_dir:
                 _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
                 return
+            export_target = _fs_expand_path(export_dir)
+            if export_target is None or not _fs_path_allowed(export_target, allow_missing_parent=True):
+                _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
+                return
             try:
                 out_dir = self._export_run(
                     session_id=session_id,
-                    export_dir=Path(export_dir).expanduser().resolve(),
+                    export_dir=export_target,
                     model_name=model_name,
                     array_name=array_name,
                     overwrite=overwrite,
@@ -5025,12 +5464,16 @@ class RecordController:
             if not session_id or not save_path:
                 _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
                 return
+            save_target = _fs_expand_path(save_path)
+            if save_target is None or not _fs_path_allowed(save_target, allow_missing_parent=True):
+                _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
+                return
             # Persist every queued capture before the archive snapshot.
             self._flush_capture_writes(timeout=5.0)
             try:
                 out_path = self._project_save(
                     session_id=session_id,
-                    save_path=Path(save_path).expanduser().resolve(),
+                    save_path=save_target,
                     project_state=project_state if isinstance(project_state, dict) else None,
                 )
             except Exception as e:
@@ -5121,8 +5564,12 @@ class RecordController:
             if not session_id or not open_path:
                 _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
                 return
+            open_target = _fs_expand_path(open_path)
+            if open_target is None or not _fs_path_allowed(open_target):
+                _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
+                return
             try:
-                state = self._project_open(session_id=session_id, open_path=Path(open_path).expanduser().resolve())
+                state = self._project_open(session_id=session_id, open_path=open_target)
             except Exception as e:
                 _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
                 return
@@ -5147,10 +5594,14 @@ class RecordController:
             if not session_id or not export_dir:
                 _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
                 return
+            dataset_target = _fs_expand_path(export_dir)
+            if dataset_target is None or not _fs_path_allowed(dataset_target, allow_missing_parent=True):
+                _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
+                return
             try:
                 out_dir = self._dataset_export(
                     session_id=session_id,
-                    export_dir=Path(export_dir).expanduser().resolve(),
+                    export_dir=dataset_target,
                 )
             except Exception as e:
                 _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
@@ -5891,7 +6342,7 @@ class RecordController:
                     for d in (class_dir, processed_dir):
                         if d.exists():
                             try:
-                                shutil.rmtree(d)
+                                _fs_safe_rmtree(d)
                             except Exception:
                                 pass
                 classes = survivors
@@ -6088,7 +6539,7 @@ class RecordController:
             ):
                 if d.exists():
                     try:
-                        shutil.rmtree(d)
+                        _fs_safe_rmtree(d)
                     except Exception:
                         pass
 
@@ -6160,9 +6611,9 @@ class RecordController:
         class_preprocess.pop(actual_name, None)
         sample_preprocess.pop(actual_name, None)
         if class_dir.exists():
-            shutil.rmtree(class_dir)
+            _fs_safe_rmtree(class_dir)
         if processed_dir.exists():
-            shutil.rmtree(processed_dir)
+            _fs_safe_rmtree(processed_dir)
         self._classes_save(cfg.dataset_root, classes, class_preprocess=class_preprocess, sample_preprocess=sample_preprocess)
         return classes
 
@@ -6766,11 +7217,12 @@ class RecordController:
 
         ts = time.strftime("%Y%m%d_%H%M%S")
         out_dir = export_dir / f"tm_dataset_{ts}"
-        # Build in a hidden temp directory, then rename: a partial dataset is
-        # never visible under its final name.
-        tmp_dir = export_dir / f".tm_dataset_{ts}.tmp"
+        # Build in a temporary sibling, then rename: a partial dataset is
+        # never visible under its final name, and an interrupted export is
+        # recognisable (and sweepable) as import.tmp-*.
+        tmp_dir = export_dir / f"import.tmp-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
         if tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            _fs_safe_rmtree(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=False)
         for class_name in classes:
             src_dir = dataset_root / sanitize_class_name(class_name)
@@ -6874,7 +7326,7 @@ class RecordController:
         # A backup snapshot reuses the cache the explicit save just built;
         # rebuilding it again would double the save latency for no gain.
         if rebuild_cache and processed_cache_dir.exists():
-            shutil.rmtree(processed_cache_dir)
+            _fs_safe_rmtree(processed_cache_dir)
         # The global mode is the FALLBACK for a class with no entry of its own,
         # so it has to come from the same place the session reads it — the
         # train_cfg the SPA actually edits.  (It used to be read from a root
@@ -6932,37 +7384,56 @@ class RecordController:
         tmp_path = save_path.with_suffix(".tmproj.tmp")
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
-        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-            zf.writestr("tm_project_state.json", json.dumps(merged_project_state, ensure_ascii=False, indent=2) + "\n")
-            if classes_meta.exists():
-                zf.write(classes_meta, arcname="tm_classes.json")
-            if latest.exists():
-                zf.write(latest, arcname="tm_train_latest.json")
-            labels = self._classes_load(dataset_root)
-            zf.writestr(Path("dataset/labels.txt").as_posix(), "\n".join(labels) + "\n")
-            zf.writestr(
-                Path("dataset/labels.json").as_posix(),
-                json.dumps({"labels": labels}, ensure_ascii=False, indent=2) + "\n",
-            )
-            if dataset_root.exists():
-                for p in dataset_root.rglob("*"):
-                    if p.is_dir():
+
+        def _zip_tree(zf: zipfile.ZipFile, base: Path, arc_root: str) -> None:
+            # followlinks=False + explicit symlink/hidden pruning: an archive
+            # must never absorb a symlink target or OS junk.
+            for walk_root, walk_dirs, walk_files in os.walk(base, followlinks=False):
+                walk_base = Path(walk_root)
+                walk_dirs[:] = [
+                    name for name in walk_dirs
+                    if not name.startswith(".")
+                    and name.strip().lower() not in {".ds_store", "__macosx"}
+                    and not (walk_base / name).is_symlink()
+                ]
+                for fname in walk_files:
+                    low = fname.strip().lower()
+                    if fname.startswith(".") or low in {".ds_store", "thumbs.db", "desktop.ini"}:
                         continue
-                    rel = p.relative_to(dataset_root)
-                    zf.write(p, arcname=str(Path("dataset") / rel))
-            if processed_cache_dir.exists():
-                for p in processed_cache_dir.rglob("*"):
-                    if p.is_dir():
+                    p = walk_base / fname
+                    try:
+                        if p.is_symlink() or not p.is_file():
+                            continue
+                    except OSError:
                         continue
-                    rel = p.relative_to(processed_cache_dir)
-                    zf.write(p, arcname=str(Path("processed_cache") / rel))
-            if include_run_dir:
-                for p in run_dir.rglob("*"):
-                    if p.is_dir():
-                        continue
-                    rel = p.relative_to(run_dir)
-                    zf.write(p, arcname=str(Path("runs/latest") / rel))
+                    zf.write(p, arcname=str(Path(arc_root) / p.relative_to(base)))
+
+        try:
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+                zf.writestr("tm_project_state.json", json.dumps(merged_project_state, ensure_ascii=False, indent=2) + "\n")
+                if classes_meta.exists():
+                    zf.write(classes_meta, arcname="tm_classes.json")
+                if latest.exists():
+                    zf.write(latest, arcname="tm_train_latest.json")
+                labels = self._classes_load(dataset_root)
+                zf.writestr(Path("dataset/labels.txt").as_posix(), "\n".join(labels) + "\n")
+                zf.writestr(
+                    Path("dataset/labels.json").as_posix(),
+                    json.dumps({"labels": labels}, ensure_ascii=False, indent=2) + "\n",
+                )
+                if dataset_root.exists():
+                    _zip_tree(zf, dataset_root, "dataset")
+                if processed_cache_dir.exists():
+                    _zip_tree(zf, processed_cache_dir, "processed_cache")
+                if include_run_dir:
+                    _zip_tree(zf, run_dir, "runs/latest")
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
         tmp_path.replace(save_path)
         return save_path
 
@@ -7191,11 +7662,11 @@ class RecordController:
             classes.append(name)
         target_dir = dataset_root / safe
         if target_dir.exists():
-            shutil.rmtree(target_dir)
+            _fs_safe_rmtree(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         processed_dir = self._processed_cache_dir(dataset_root) / safe
         if processed_dir.exists():
-            shutil.rmtree(processed_dir)
+            _fs_safe_rmtree(processed_dir)
         restored = 0
         for filename, data in payloads:
             try:
@@ -7245,9 +7716,11 @@ class RecordController:
 
         dataset_root = cfg.dataset_root
         workspace_root = dataset_root.parent.resolve()
-        tmp_dir = workspace_root / f".tmproj_import_{int(time.time())}"
+        tmp_dir = workspace_root / (
+            f"import.tmp-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+        )
         if tmp_dir.exists():
-            shutil.rmtree(tmp_dir)
+            _fs_safe_rmtree(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
         try:
@@ -7323,13 +7796,51 @@ class RecordController:
 
             self._project_reset(session_id=session_id)
 
-            for p in in_dataset.rglob("*"):
-                if p.is_dir():
-                    continue
-                rel = p.relative_to(in_dataset)
-                out = dataset_root / rel
-                out.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, out)
+            # Build the restored dataset in a transactional sibling and swap
+            # it in with os.replace: a failure can never leave a half-restored
+            # dataset visible to the session.
+            restore_stage = workspace_root / (
+                f"import.tmp-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}-restore"
+            )
+            _fs_safe_rmtree(restore_stage)
+            restore_stage.mkdir(parents=True, exist_ok=False)
+            try:
+                for restore_root, restore_dirs, restore_files in os.walk(in_dataset, followlinks=False):
+                    restore_base = Path(restore_root)
+                    restore_dirs[:] = [
+                        name for name in restore_dirs
+                        if not (restore_base / name).is_symlink()
+                    ]
+                    for fname in restore_files:
+                        if str(fname).strip().lower() in {".ds_store", "thumbs.db", "desktop.ini"}:
+                            continue
+                        p = restore_base / fname
+                        if p.is_symlink():
+                            continue
+                        rel = p.relative_to(in_dataset)
+                        out = restore_stage / rel
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(p, out)
+                old_dataset: Optional[Path] = None
+                if dataset_root.exists() or dataset_root.is_symlink():
+                    old_dataset = workspace_root / (
+                        f"import.tmp-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}-old"
+                    )
+                    os.replace(dataset_root, old_dataset)
+                try:
+                    os.replace(restore_stage, dataset_root)
+                except Exception:
+                    if old_dataset is not None and not dataset_root.exists():
+                        try:
+                            os.replace(old_dataset, dataset_root)
+                        except Exception:
+                            pass
+                    raise
+                if old_dataset is not None:
+                    _fs_safe_rmtree(old_dataset)
+            finally:
+                if restore_stage.exists():
+                    _fs_safe_rmtree(restore_stage)
 
             # Authoritative sample order: zip mtimes only have 2-second
             # resolution, so burst captures (several samples per second)
@@ -7416,7 +7927,7 @@ class RecordController:
             processed_cache_in = tmp_dir / str(manifest.get("processed_cache_dir") or "")
             processed_cache_out = self._processed_cache_dir(dataset_root)
             if processed_cache_out.exists():
-                shutil.rmtree(processed_cache_out)
+                _fs_safe_rmtree(processed_cache_out)
             try:
                 self._rebuild_processed_cache(
                     dataset_root,
@@ -7435,7 +7946,7 @@ class RecordController:
                 # A rebuild failure must not abort the open: fall back to the
                 # archive's cached glyphs when the project bundled them.
                 if processed_cache_in.exists():
-                    shutil.copytree(processed_cache_in, processed_cache_out)
+                    shutil.copytree(processed_cache_in, processed_cache_out, symlinks=True, ignore_dangling_symlinks=True)
 
             # A trained model survives this open only when the ARCHIVE ITSELF
             # bundled one.  The record inside names absolute paths from the
@@ -7459,9 +7970,9 @@ class RecordController:
                 run_src = (tmp_dir / run_dir_hint) if run_dir_hint else None
                 if isinstance(meta, dict) and run_src is not None and run_src.exists():
                     if run_dst.exists():
-                        shutil.rmtree(run_dst)
+                        _fs_safe_rmtree(run_dst)
                     run_dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copytree(run_src, run_dst)
+                    shutil.copytree(run_src, run_dst, symlinks=True, ignore_dangling_symlinks=True)
                     meta["run_dir"] = str(run_dst)
                     for key in ["keras_model_path", "tflite_path", "model_h_path", "model_cpp_path"]:
                         nm = Path(str(meta.get(key) or "")).name
@@ -7527,7 +8038,7 @@ class RecordController:
             return self._project_state_payload(dataset_root, project_state=project_state)
         finally:
             if tmp_dir.exists():
-                shutil.rmtree(tmp_dir)
+                _fs_safe_rmtree(tmp_dir)
 
     def _bind_project(self, raw_path: Any, raw_folder: Any = None) -> Dict[str, Any]:
         """Attach a live session to an EXISTING project on disk.
@@ -7541,6 +8052,12 @@ class RecordController:
         """
         target = _fs_expand_path(raw_path)
         folder = _fs_expand_path(raw_folder) if raw_folder not in (None, "") else None
+        # Allowlist BEFORE any exists()/is_dir() probe, including free text.
+        for candidate in (folder, target):
+            if candidate is None:
+                continue
+            if not _fs_path_allowed(candidate, allow_missing_parent=True):
+                return {"ok": "0", "error": "Selected path is a protected system directory.", "status": 403}
         tmproj: Optional[Path] = None
         if folder is not None and folder.is_dir():
             root = folder
@@ -7556,7 +8073,7 @@ class RecordController:
         except Exception:
             pass
         if not _fs_path_allowed(root):
-            return {"ok": "0", "error": "project folder is outside the allowed workspace.", "status": 403}
+            return {"ok": "0", "error": "Selected path is a protected system directory.", "status": 403}
         if tmproj is None:
             preferred = root / f"{root.name}.tmproj"
             if preferred.exists():
@@ -7812,7 +8329,7 @@ class RecordController:
             for p in list(dataset_root.iterdir()):
                 try:
                     if p.is_dir():
-                        shutil.rmtree(p)
+                        _fs_safe_rmtree(p)
                     else:
                         p.unlink(missing_ok=True)
                 except Exception:
@@ -7831,7 +8348,7 @@ class RecordController:
         runs_dir = workspace_root / "runs"
         if runs_dir.exists():
             try:
-                shutil.rmtree(runs_dir)
+                _fs_safe_rmtree(runs_dir)
             except Exception:
                 pass
         self._classes_save(dataset_root, [])
@@ -7912,7 +8429,7 @@ class RecordController:
         processed_dir = self._processed_cache_dir(cfg.dataset_root) / sanitize_class_name(class_name)
         if processed_dir.exists():
             try:
-                shutil.rmtree(processed_dir)
+                _fs_safe_rmtree(processed_dir)
             except Exception:
                 pass
         sample_preprocess = self._sample_preprocess_load(cfg.dataset_root)
@@ -12578,18 +13095,33 @@ def _save_png(dataset_root: Path, class_name: str, png: bytes) -> Path:
     out_dir = dataset_root / safe
     out_dir.mkdir(parents=True, exist_ok=True)
     p = out_dir / (uuid.uuid4().hex + ".png")
-    p.write_bytes(png)
+    # Transactional file write: a crash mid-import leaves no half PNG.
+    tmp = p.with_suffix(".png.tmp")
+    tmp.write_bytes(png)
+    os.replace(tmp, p)
     return p
 
 
 def _list_class_image_files(class_dir: Path) -> List[Path]:
     if not class_dir.exists():
         return []
-    return sorted(
-        [p for p in class_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    out: List[Path] = []
+    try:
+        entries = list(class_dir.iterdir())
+    except OSError:
+        return []
+    for p in entries:
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+        except OSError:
+            continue
+        name = p.name
+        if name.startswith(".") or name.strip().lower() in {".ds_store", "thumbs.db", "desktop.ini"}:
+            continue
+        if p.suffix.lower() in IMAGE_EXTS:
+            out.append(p)
+    return sorted(out, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def _preview_item_payload(path: Path) -> Dict[str, str]:
