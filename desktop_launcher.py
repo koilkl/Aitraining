@@ -313,18 +313,24 @@ def _dispatch_ui(callback) -> bool:
 
 
 class _ShellApi:
+    # NOTE: the window/controller references MUST stay private (leading
+    # underscore).  pywebview's inject_pywebview() walks every public
+    # attribute of the js_api object to expose nested methods; a public
+    # `window` attribute makes it recurse through Window -> native WinForms
+    # form -> the whole .NET/WebView2 object graph from a non-UI thread at
+    # every launch.  On Windows that froze the app for many seconds
+    # (occasionally deadlocking it — "not responding") and filled stderr
+    # with "Error while processing window.native..." lines.
     def __init__(self, controller=None) -> None:
-        self.window = None
-        self.controller = controller
+        self._window = None
+        self._controller = controller
         self._compact_size = (1040, 680)
         self._window_mode = "launcher"
         self._drag_origin = None
         self._menu_target = None
-        self._resize_frame = None
-        self._resize_edge = "e"
 
     def bind(self, window: "webview.Window") -> None:
-        self.window = window
+        self._window = window
 
     def quit_app(self) -> bool:
         """Expose `window.pywebview.api.quit_app()` to the custom × button.
@@ -332,15 +338,15 @@ class _ShellApi:
         Destroys the frameless window, releases camera/serial/server threads,
         and hard-exits the process so no background controller survives.
         """
-        window = self.window
+        window = self._window
         if window is not None:
             # destroy() is an NSWindow operation; run it on the Cocoa main
             # thread, never on the JS-bridge thread that called this method.
             _dispatch_ui(lambda: window.destroy())
 
-        if self.controller is not None:
+        if self._controller is not None:
             try:
-                self.controller.release_all_resources()
+                self._controller.release_all_resources()
             except Exception:
                 pass
         # The window event may already exit; this is the guaranteed path for
@@ -348,8 +354,74 @@ class _ShellApi:
         threading.Timer(0.1, _force_exit).start()
         return True
 
+    def _win_dpi_scale(self) -> float:
+        """Logical-to-physical factor pywebview's WinForms backend uses.
+
+        pywebview's winforms ``move`` / ``resize`` multiply their arguments
+        by ``GetDpiForWindow(hwnd) / 96`` (and ``get_position`` / ``get_size``
+        divide by it), so every coordinate handed to ``window.move`` /
+        ``window.resize`` is a logical (96-DPI) pixel.  ``webview.screens``
+        reports the display rectangles in *physical* pixels in a DPI-aware
+        process, so they must be divided by this factor first — passing them
+        through unscaled put the window at ``scale × centre`` (bottom-right,
+        cut off at 150 % scaling).
+        """
+        try:
+            import ctypes
+
+            window = self._window
+            native = getattr(window, "native", None) if window is not None else None
+            hwnd = int(native.Handle.ToInt32()) if native is not None else 0
+            if hwnd:
+                dpi = int(ctypes.windll.user32.GetDpiForWindow(hwnd))
+                if dpi > 0:
+                    return dpi / 96.0
+        except Exception:
+            pass
+        return 1.0
+
+    def _win_screen_rects(self):
+        """(full, work) display rectangles in logical px: (x, y, width, height).
+
+        ``webview.screens[0]`` reports the display bounds in physical pixels
+        on Windows (the process is DPI-aware) and ``Screen.frame`` is the
+        WinForms WorkingArea (taskbar excluded) in the same physical pixels.
+        Both are divided by the window's DPI scale so they can be passed
+        straight to ``window.move`` / ``window.resize``.
+        """
+        import webview as _webview
+
+        screen = _webview.screens[0]
+        scale = self._win_dpi_scale() or 1.0
+        full = (
+            float(getattr(screen, "x", 0) or 0),
+            float(getattr(screen, "y", 0) or 0),
+            float(getattr(screen, "width", 1440) or 1440),
+            float(getattr(screen, "height", 900) or 900),
+        )
+        work = full
+        frame = getattr(screen, "frame", None)
+        if frame is not None:
+            try:
+                candidate = (
+                    float(frame.X),
+                    float(frame.Y),
+                    float(frame.Width),
+                    float(frame.Height),
+                )
+                if candidate[2] > 0 and candidate[3] > 0:
+                    work = candidate
+            except Exception:
+                pass
+        return tuple(v / scale for v in full), tuple(v / scale for v in work)
+
     def _visible_screen_rect(self):
-        """(x, y, width, height) of the active display's usable area."""
+        """(x, y, width, height) of the active display's usable area.
+
+        macOS: Cocoa bottom-left points (bottom-origin y, like AppKit).
+        Windows: top-origin logical pixels — exactly what ``window.move`` /
+        ``window.resize`` expect (see ``_win_dpi_scale``).
+        """
         if sys.platform == "darwin":
             try:
                 from AppKit import NSScreen
@@ -361,6 +433,12 @@ class _ShellApi:
                     int(frame.size.width),
                     int(frame.size.height),
                 )
+            except Exception:
+                pass
+        if os.name == "nt":
+            try:
+                _full, work = self._win_screen_rects()
+                return tuple(int(round(v)) for v in work)
             except Exception:
                 pass
         try:
@@ -377,7 +455,10 @@ class _ShellApi:
             return None
 
     def _full_screen_rect(self):
-        """(x, y, width, height) of the whole display, menu bar/Dock included."""
+        """(x, y, width, height) of the whole display, menu bar/Dock included.
+
+        Same coordinate spaces as ``_visible_screen_rect``.
+        """
         if sys.platform == "darwin":
             try:
                 from AppKit import NSScreen
@@ -389,6 +470,12 @@ class _ShellApi:
                     int(frame.size.width),
                     int(frame.size.height),
                 )
+            except Exception:
+                pass
+        if os.name == "nt":
+            try:
+                full, _work = self._win_screen_rects()
+                return tuple(int(round(v)) for v in full)
             except Exception:
                 pass
         try:
@@ -403,6 +490,17 @@ class _ShellApi:
             )
         except Exception:
             return self._visible_screen_rect()
+
+    def _start_page_fullscreen(self) -> bool:
+        """Global Settings → Start Page: True when the launcher fills the
+        display instead of the centered 1040×680 half-screen card."""
+        try:
+            from record_controller import _load_global_settings
+
+            value = str(_load_global_settings().get("startPage") or "half").strip().lower()
+            return value in {"full", "fullscreen", "full_screen"}
+        except Exception:
+            return False
 
     @staticmethod
     def _set_presentation(fullscreen: bool = False) -> None:
@@ -511,7 +609,26 @@ class _ShellApi:
             pass
 
     def _log_window_state(self, label: str) -> None:
-        window = self.window
+        window = self._window
+        if sys.platform != "darwin":
+            # Windows/Linux: just record the pywebview geometry (logical px).
+            if window is None:
+                _direct_log(f"{label}: window unavailable")
+                return
+
+            def _log_plain() -> None:
+                try:
+                    _direct_log(
+                        f"{label}: x={int(getattr(window, 'x', 0) or 0)}, "
+                        f"y={int(getattr(window, 'y', 0) or 0)}, "
+                        f"size={int(getattr(window, 'width', 0) or 0)}x"
+                        f"{int(getattr(window, 'height', 0) or 0)}"
+                    )
+                except Exception as exc:
+                    _direct_log(f"{label} state log failed: {exc}")
+
+            _dispatch_ui(_log_plain)
+            return
         native = getattr(window, "native", None) if window is not None else None
         if native is None and window is not None:
             native = getattr(window, "_window", None)
@@ -570,29 +687,23 @@ class _ShellApi:
         _dispatch_ui(_apply)
         return True
 
-    @staticmethod
-    def _apply_native_rect(native, x: int, y: int, width: int, height: int) -> bool:
-        if native is None or not hasattr(native, "setFrame_display_"):
-            return False
-        try:
-            from AppKit import NSMakeRect
-
-            native.setFrame_display_(NSMakeRect(int(x), int(y), int(width), int(height)), True)
-            return True
-        except Exception:
-            return False
-
     def _pywebview_top_y(self, y_bottom: int, height: int) -> int:
         """Convert a Cocoa bottom-left y into pywebview's top-origin y.
 
-        pywebview's cocoa backend implements ``move(x, y)`` as
+        macOS only: pywebview's cocoa backend implements ``move(x, y)`` as
         ``flipped_y = screen.height - y`` against the FULL screen frame.
         Callers here hold ``visibleFrame`` coordinates (bottom-left origin,
         menu bar / Dock excluded), so passing ``y`` straight through shifted
         the window down by the Dock offset — the off-screen-to-the-bottom
         bug.  Resize first (it preserves the top-left), then move with this
         converted value.
+
+        On Windows the WinForms backend already speaks top-origin logical
+        pixels (``SetWindowPos`` with a top-left y, scaled by its DPI
+        factor), so the value passes through unchanged.
         """
+        if sys.platform != "darwin":
+            return int(y_bottom)
         try:
             import webview as _webview
 
@@ -620,7 +731,28 @@ class _ShellApi:
         except Exception:
             return False
 
+    def _fill_screen_frame(self, window) -> bool:
+        """Fill the whole display (full-screen workspace / full-screen Start
+        Page) using logical coordinates — Windows' ``move``/``resize`` are
+        DPI-scaled, see ``_win_dpi_scale``."""
+        rect = self._full_screen_rect()
+        if rect is None:
+            return False
+        x, y, width, height = rect
+        try:
+            window.resize(width, height)
+            window.move(x, y)
+            return True
+        except Exception:
+            return False
+
     def _center_launcher_frame(self, native, window, width: int = 1040, height: int = 680) -> bool:
+        # Global Settings → Start Page: "full" fills the display, "half" is
+        # the centered 1040×680 card.  On macOS the full-screen Start Page is
+        # a native fullscreen window (handled in enter_launcher_window), so
+        # this placement is always the windowed 1040×680 frame there.
+        if sys.platform != "darwin" and self._start_page_fullscreen():
+            return self._fill_screen_frame(window)
         rect = self._visible_screen_rect()
         if rect is not None:
             sx, sy, sw, sh = rect
@@ -642,12 +774,11 @@ class _ShellApi:
 
     def _finish_launcher_restore(self) -> None:
         """Strip to Borderless and restore the centered Launcher frame."""
-        window = self.window
+        window = self._window
         if window is None:
             return
         native = getattr(window, "native", None) or getattr(window, "_window", None)
         self._window_mode = "launcher"
-        self._resize_frame = None
 
         def _apply() -> None:
             try:
@@ -673,9 +804,9 @@ class _ShellApi:
 
     def on_window_entered_fullscreen(self) -> None:
         """windowDidEnterFullScreen_: ensure the native traffic lights remain."""
-        if self._window_mode != "workspace" or self.window is None:
+        if self._window_mode != "workspace" or self._window is None:
             return
-        native = getattr(self.window, "native", None) or getattr(self.window, "_window", None)
+        native = getattr(self._window, "native", None) or getattr(self._window, "_window", None)
         if native is None:
             return
 
@@ -701,7 +832,7 @@ class _ShellApi:
         yellow / green buttons and there is then no way back).  Only an
         explicit enter_launcher_window() returns to the sharp Launcher frame.
         """
-        window = self.window
+        window = self._window
         if window is None:
             return
         native = getattr(window, "native", None) or getattr(window, "_window", None)
@@ -745,13 +876,12 @@ class _ShellApi:
 
     def enter_workspace_window(self) -> bool:
         """Enter real macOS native fullscreen with system traffic lights."""
-        window = self.window
+        window = self._window
         if window is None:
             return False
         self._compact_size = (1040, 680)
         self._window_mode = "workspace"
         self._drag_origin = None
-        self._resize_frame = None
 
         def _apply() -> None:
             self._set_presentation(False)
@@ -771,16 +901,9 @@ class _ShellApi:
                 # logs the settled FullScreen=True state (proof line).
                 self._log_window_state("Workspace")
                 return
-            # Non-Cocoa fallback: fill the screen frame.
-            rect = self._full_screen_rect()
-            if rect is not None:
-                x, y, width, height = rect
-                try:
-                    window.resize(width, height)
-                    window.move(x, self._pywebview_top_y(y, height))
-                    return
-                except Exception:
-                    pass
+            # Non-Cocoa fallback (Windows): fill the screen frame.
+            if self._fill_screen_frame(window):
+                return
             try:
                 window.maximize()
             except Exception:
@@ -790,14 +913,19 @@ class _ShellApi:
         return True
 
     def enter_launcher_window(self) -> bool:
-        """Restore the centered 1040×680 sharp-cornered Launcher frame."""
-        window = self.window
+        """Restore the sharp-cornered Launcher frame.
+
+        Global Settings → Start Page decides the size: "half" is the centered
+        1040×680 card, "full" fills the display (native fullscreen on macOS,
+        like the workspace; the full screen bounds on Windows).
+        """
+        window = self._window
         if window is None:
             return False
         self._window_mode = "launcher"
         self._drag_origin = None
-        self._resize_frame = None
         width, height = 1040, 680
+        full_page = self._start_page_fullscreen()
 
         def _apply() -> None:
             self._set_presentation(False)
@@ -807,16 +935,33 @@ class _ShellApi:
                 pass
             native = getattr(window, "native", None) or getattr(window, "_window", None)
             if sys.platform == "darwin" and native is not None:
+                in_fullscreen = False
                 try:
                     from AppKit import NSWindowStyleMaskFullScreen
 
-                    if int(native.styleMask()) & NSWindowStyleMaskFullScreen:
-                        # Let windowDidExitFullScreen_ strip/recenter after
-                        # the native exit animation.
-                        native.toggleFullScreen_(None)
-                        return
+                    in_fullscreen = bool(
+                        int(native.styleMask()) & NSWindowStyleMaskFullScreen
+                    )
                 except Exception:
                     pass
+                if full_page:
+                    # Full-screen Start Page: same presentation as the
+                    # workspace (menu bar / Dock auto-hide, traffic lights).
+                    self._apply_workspace_style(native)
+                    try:
+                        if not in_fullscreen:
+                            native.toggleFullScreen_(None)
+                        else:
+                            native.makeKeyAndOrderFront_(None)
+                    except Exception:
+                        pass
+                    self._log_window_state("Launcher")
+                    return
+                if in_fullscreen:
+                    # Let windowDidExitFullScreen_ strip/recenter after
+                    # the native exit animation.
+                    native.toggleFullScreen_(None)
+                    return
                 self._apply_launcher_style(native)
                 self._center_launcher_frame(native, window, width, height)
                 self._log_window_state("Launcher")
@@ -828,7 +973,7 @@ class _ShellApi:
 
     def toggle_fullscreen(self) -> bool:
         """Ctrl+Cmd+F / View > Toggle Full Screen."""
-        window = self.window
+        window = self._window
         if window is None:
             return False
         if self._window_mode == "launcher":
@@ -861,12 +1006,23 @@ class _ShellApi:
 
     def begin_window_drag(self) -> bool:
         """Capture the frame origin for a Launcher-only custom window drag."""
-        if self._window_mode != "launcher" or self.window is None:
+        if self._window_mode != "launcher" or self._window is None:
             return False
-        window = self.window
+        window = self._window
         self._drag_origin = None
 
         def _capture() -> None:
+            if sys.platform == "darwin":
+                # Cocoa frame origin (bottom-left points): exact, so the drag
+                # never mixes the top-origin y that window.x/window.y report.
+                try:
+                    native = getattr(window, "native", None) or getattr(window, "_window", None)
+                    frame = native.frame() if native is not None else None
+                    if frame is not None:
+                        self._drag_origin = (int(frame.origin.x), int(frame.origin.y))
+                        return
+                except Exception:
+                    pass
             try:
                 x = getattr(window, "x", None)
                 y = getattr(window, "y", None)
@@ -875,22 +1031,15 @@ class _ShellApi:
                     return
             except Exception:
                 pass
-            try:
-                native = getattr(window, "native", None) or getattr(window, "_window", None)
-                frame = native.frame() if native is not None else None
-                if frame is not None:
-                    self._drag_origin = (int(frame.origin.x), int(frame.origin.y))
-            except Exception:
-                pass
 
         _dispatch_ui(_capture)
         return True
 
     def window_drag_to(self, dx=0, dy=0) -> bool:
         """Move the window by a cursor delta from `begin_window_drag`."""
-        if self._window_mode != "launcher" or self.window is None:
+        if self._window_mode != "launcher" or self._window is None:
             return False
-        window = self.window
+        window = self._window
         offset_x = int(float(dx or 0))
         offset_y = int(float(dy or 0))
 
@@ -899,16 +1048,19 @@ class _ShellApi:
             if origin is None:
                 return
             target_x = int(origin[0]) + offset_x
-            target_y = int(origin[1]) + offset_y
             try:
                 native = getattr(window, "native", None) or getattr(window, "_window", None)
                 if sys.platform == "darwin" and native is not None and hasattr(native, "setFrameOrigin_"):
-                    native.setFrameOrigin_((target_x, target_y))
+                    # Cocoa origin is bottom-left: dragging down (positive dy
+                    # from the top-origin pointer) lowers the frame origin.
+                    native.setFrameOrigin_((target_x, int(origin[1]) - offset_y))
                     return
             except Exception:
                 pass
             try:
-                window.move(target_x, target_y)
+                # Windows: top-origin logical px; pywebview scales by the
+                # window's DPI factor (see _win_dpi_scale).
+                window.move(target_x, int(origin[1]) + offset_y)
             except Exception:
                 pass
 
@@ -916,83 +1068,21 @@ class _ShellApi:
         return True
 
     def begin_window_resize(self, edge: str = "e") -> bool:
-        """Capture the Launcher's frame for an HTML resize-grip drag."""
-        if self._window_mode != "launcher" or self.window is None:
-            return False
-        if sys.platform != "darwin":
-            return False
-        window = self.window
-        native = getattr(window, "native", None) or getattr(window, "_window", None)
-        if native is None or not hasattr(native, "frame"):
-            return False
-        self._resize_edge = str(edge or "e").lower()
-        self._resize_frame = None
+        """No-op: the Launcher window is fixed-size (not resizable) by design.
 
-        def _capture() -> None:
-            try:
-                frame = native.frame()
-                self._resize_frame = (
-                    int(frame.origin.x),
-                    int(frame.origin.y),
-                    int(frame.size.width),
-                    int(frame.size.height),
-                )
-            except Exception:
-                self._resize_frame = None
-
-        _dispatch_ui(_capture)
-        return True
+        Kept so an older shell build's resize grips cannot change the frame.
+        """
+        return False
 
     def window_resize_to(self, dx=0, dy=0) -> bool:
-        """Resize the Launcher from cumulative pointer deltas (top-origin).
-
-        HTML grips exist because pywebview's borderless NSWindow ignores
-        ``resizable=True`` for edge drags.  Deltas are measured from the
-        pointer-down point; min_size is enforced here, not by pywebview.
-        """
-        if self._window_mode != "launcher" or self.window is None:
-            return False
-        if self._resize_frame is None:
-            return False
-        try:
-            offset_x = int(float(dx or 0))
-            offset_y = int(float(dy or 0))
-        except Exception:
-            return False
-        edge = self._resize_edge
-        window = self.window
-
-        def _apply() -> None:
-            frame = self._resize_frame
-            if frame is None:
-                return
-            x, y, width, height = frame
-            min_width, min_height = 960, 640
-            if "e" in edge:
-                width = max(min_width, width + offset_x)
-            if "w" in edge:
-                new_width = max(min_width, width - offset_x)
-                x += width - new_width
-                width = new_width
-            if "n" in edge:
-                # Top edge: drag up (negative dy) grows the window upward.
-                height = max(min_height, height - offset_y)
-            if "s" in edge:
-                # Bottom edge: drag down (positive dy) lowers the bottom.
-                new_height = max(min_height, height + offset_y)
-                y += height - new_height
-                height = new_height
-            native = getattr(window, "native", None) or getattr(window, "_window", None)
-            self._apply_native_rect(native, x, y, width, height)
-
-        _dispatch_ui(_apply)
-        return True
+        """No-op: the Launcher window is fixed-size (not resizable) by design."""
+        return False
 
     def request_reflow(self, reason: str = "") -> bool:
-        if self.window is None:
+        if self._window is None:
             return False
-        _schedule_window_layout_refresh(self.window, reason=reason)
-        _maybe_native_resize_nudge(self.window, reason=reason)
+        _schedule_window_layout_refresh(self._window, reason=reason)
+        _maybe_native_resize_nudge(self._window, reason=reason)
         return True
 
     def pick_upload_files(self, base_url: str, session: str, class_name: str) -> list:

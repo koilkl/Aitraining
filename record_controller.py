@@ -1361,6 +1361,10 @@ def _default_global_settings() -> Dict[str, Any]:
         # Explorer preference.  Dotfiles/OS-hidden entries are hidden unless
         # the user flips the Global Settings toggle.
         "show_hidden_files": False,
+        # Start Page window size: "half" = centered 1040×680 launcher card,
+        # "full" = the launcher fills the display (desktop_launcher reads it
+        # when entering the launcher window; Global Settings exposes it).
+        "startPage": "half",
     }
 
 
