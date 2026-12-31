@@ -528,19 +528,28 @@ dmgbuild -s dmg_settings.py "TFLiteTraining" "dist/TFLiteTraining.dmg"
 
 Artifacts: `dist/TFLiteTraining.app`, `dist/TFLiteTraining.dmg`.
 
-## 12. Windows (.exe)
+## 12. Windows (.exe installer)
+
+Two-stage build: `build_windows.ps1` produces the frozen app, then
+`package_windows.ps1` wraps it in an Inno Setup installer (falling back to a
+`.zip` when Inno Setup is not installed).
 
 ```powershell
 cd AItraining
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-py -m pip install -r requirements.txt
-py -m pip install -r requirements-dev.txt
-py -m pip install pyinstaller
-python -m PyInstaller --clean --noconfirm TFLiteTraining.spec
+.\build_windows.ps1 -Clean          # venv + PyInstaller -> dist\TFLiteTraining\
+.\package_windows.ps1 -Version 2.4.14   # Inno Setup -> TFLiteTraining-Setup-v2.4.14.exe
 ```
 
-Artifact: `dist\TFLiteTraining\TFLiteTraining.exe`.
+Artifacts:
+
+- `dist\TFLiteTraining\TFLiteTraining.exe` — the frozen app (stage 1)
+- `dist\TFLiteTraining-Setup-v2.4.14.exe` — the installer (stage 2, needs Inno Setup 6:
+  `winget install JRSoftware.InnoSetup`). Without Inno Setup it emits
+  `dist\TFLiteTraining-windows-x64-v2.4.14.zip` instead.
+
+`build_windows.ps1` prefers Python 3.11 (`py -3.11`) and, before rebuilding,
+kills a running `TFLiteTraining.exe` / leaked `msedgewebview2.exe` processes
+that otherwise lock `dist\` with `WinError 5`.
 
 ## FAQ
 
