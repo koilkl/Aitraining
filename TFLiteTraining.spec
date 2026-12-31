@@ -20,7 +20,7 @@ datas += [('AIoScouts.png', '.'), ('THIRD_PARTY_NOTICES.md', '.'),
 binaries = []
 hiddenimports = []
 
-# macOS multiprocessing support — critical for frozen apps using spawn
+# multiprocessing support — critical for frozen apps using spawn
 hiddenimports += [
     'multiprocessing',
     'multiprocessing.process',
@@ -28,9 +28,15 @@ hiddenimports += [
     'multiprocessing.synchronize',
     'multiprocessing.pool',
     'multiprocessing.spawn',
+    'multiprocessing.heap',
+    'multiprocessing.reduction',
+    'multiprocessing.resource_tracker',
     '_multiprocessing',
     'ctypes',
     'ctypes.macholib',
+    # Windows pyserial backend (list_ports resolves to this on Windows)
+    'serial.tools.list_ports_windows',
+    'serial.tools.list_ports_common',
 ]
 
 tmp_ret = collect_all('streamlit')
@@ -41,7 +47,11 @@ tmp_ret = collect_all('cv2')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 tmp_ret = collect_all('tensorflow')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+# Exclude the C++ headers under tensorflow/include — they are dev-only, bloat
+# the bundle by ~1 GB, and their deep paths exceed Windows MAX_PATH in the
+# installer (Inno Setup fails with "系统找不到指定的路径").
+tf_datas = [d for d in tmp_ret[0] if '/tensorflow/include/' not in str(d[0]).replace('\\', '/')]
+datas += tf_datas; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 tmp_ret = collect_all('serial')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
@@ -138,13 +148,15 @@ coll = COLLECT(
     upx_exclude=[],
     name='TFLiteTraining',
 )
-app = BUNDLE(
-    coll,
-    name='TFLiteTraining.app',
-    icon='AIoScouts.icns' if sys.platform == 'darwin' else None,
-    bundle_identifier='ai.tflite.training',
-    info_plist={
-        'NSCameraUsageDescription': 'TFLiteTraining needs camera access to capture training samples.',
-        'NSHighResolutionCapable': True,
-    },
-)
+# macOS: bundle into .app; Windows: COLLECT alone produces a dist folder with the .exe
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name='TFLiteTraining.app',
+        icon='AIoScouts.icns',
+        bundle_identifier='ai.tflite.training',
+        info_plist={
+            'NSCameraUsageDescription': 'TFLiteTraining needs camera access to capture training samples.',
+            'NSHighResolutionCapable': True,
+        },
+    )
