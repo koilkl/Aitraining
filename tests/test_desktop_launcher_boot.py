@@ -27,6 +27,23 @@ SHELL = REPO_ROOT / "AIoScout_UI_Shell.html"
 LAUNCHER = REPO_ROOT / "AItraining" / "desktop_launcher.py"
 
 
+def _suppress_startup_tour(page):
+    """Pre-seed the tutorial's localStorage flags so the first-visit v3 tour
+    does not auto-open over the workspace in headless tests (its 4-scrim
+    spotlight intercepts clicks on #btnReturnHome etc.)."""
+    try:
+        page.add_init_script(
+            "try {"
+            " ['image', 'ocr', 'sign_ocr'].forEach(function (t) {"
+            "  localStorage.setItem('tm_tour_seen_' + t + '_v3', '1');"
+            "  localStorage.setItem('tm_tour_autoskip_' + t + '_v3', '1');"
+            " });"
+            "} catch (e) {}"
+        )
+    except Exception:
+        pass
+
+
 def _call(base: str, path: str, payload: dict | None = None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(
@@ -456,6 +473,7 @@ def test_explorer_hidden_files_views_search_and_keyboard(controller):
             manager.stop()
             pytest.skip(f"Chromium unavailable: {exc}")
         page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _suppress_startup_tour(page)
         errors: list[str] = []
         requests: list[str] = []
         page.on("pageerror", lambda e: errors.append(str(e)))
@@ -638,6 +656,7 @@ def test_webcam_selector_reconnects_and_drag_guards(controller):
             manager.stop()
             pytest.skip(f"Chromium unavailable: {exc}")
         page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _suppress_startup_tour(page)
         requests: list[tuple[str, str]] = []
         errors: list[str] = []
         page.on(
@@ -811,6 +830,7 @@ def test_cold_boot_new_open_and_file_browser(controller):
             manager.stop()
             pytest.skip(f"Chromium unavailable: {exc}")
         page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _suppress_startup_tour(page)
         errors: list[str] = []
         requests: list[str] = []
         page.on("pageerror", lambda e: errors.append(str(e)))
@@ -932,6 +952,9 @@ def test_launcher_borderless_and_workspace_native_fullscreen(monkeypatch):
         "_visible_screen_rect",
         lambda self: (0, 0, 1440, 900),
     )
+    # Hermetic: the Half-Screen Start Page regardless of the user's real
+    # Global Settings startPage value.
+    monkeypatch.setattr(desktop_launcher._ShellApi, "_start_page_fullscreen", lambda self: False)
 
     class Layer:
         def __init__(self):
@@ -1047,17 +1070,19 @@ def test_launcher_borderless_and_workspace_native_fullscreen(monkeypatch):
     assert layer.corner == 0.0 and layer.masks is True
     assert any("styleMask=0, fullscreen=False" in m for m in logs)
 
-    # Workspace: Titled|Closable|Miniaturizable|Resizable|FullSizeContent,
-    # traffic lights visible+enabled, native fullscreen toggle.
+    # Workspace: Titled|Closable|Miniaturizable|Resizable (FullSizeContentView
+    # CLEARED so the content sits below the titlebar, never under the traffic
+    # lights), traffic lights visible+enabled, native fullscreen toggle on the
+    # same main-thread turn.
     assert api.enter_workspace_window() is True
     for bit in (
         NSWindowStyleMaskTitled,
         NSWindowStyleMaskClosable,
         NSWindowStyleMaskMiniaturizable,
         NSWindowStyleMaskResizable,
-        NSWindowStyleMaskFullSizeContentView,
     ):
         assert window.native.mask & bit
+    assert not (window.native.mask & NSWindowStyleMaskFullSizeContentView)
     assert window.native.collection == NSWindowCollectionBehaviorFullScreenPrimary
     assert window.native.toggles == 1
     assert all((not b.hidden and b.enabled) for b in window.native.buttons)
@@ -1138,6 +1163,7 @@ def test_configure_native_window_forces_pure_borderless_square_corners(monkeypat
 
     monkeypatch.setattr(desktop_launcher, "_dispatch_ui", lambda cb: (cb(), True)[1])
     monkeypatch.setattr(desktop_launcher.sys, "platform", "darwin", raising=False)
+    monkeypatch.setattr(desktop_launcher._ShellApi, "_start_page_fullscreen", lambda self: False)
 
     class Layer:
         def __init__(self):

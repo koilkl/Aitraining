@@ -312,16 +312,68 @@ def _dispatch_ui(callback) -> bool:
         return False
 
 
+_WINDOW_HOST_KEY_PATCHED = False
+
+
+def _patch_pywebview_window_host() -> bool:
+    """Make pywebview's NSWindow subclass key/main-capable when borderless.
+
+    The Half-Screen Start Page is a true ``NSWindowStyleMaskBorderless`` (0)
+    NSWindow.  A plain borderless NSWindow reports ``canBecomeMainWindow ==
+    NO`` and pywebview's ``BrowserView.WindowHost`` only overrides
+    ``canBecomeKeyWindow`` (``self.focus``).  Patch the ObjC class so BOTH
+    ``canBecomeKeyWindow`` and ``canBecomeMainWindow`` return True even when
+    ``styleMask == 0`` — keyboard typing in ``<input>`` fields (e.g. the
+    "New Project" name) and key/main-window focus stay fully functional on
+    the borderless card.
+
+    Idempotent: runs once per process.  Silent no-op off macOS / when the
+    pywebview Cocoa backend is not importable.
+    """
+    global _WINDOW_HOST_KEY_PATCHED
+    if _WINDOW_HOST_KEY_PATCHED:
+        return True
+    if sys.platform != "darwin":
+        return False
+    try:
+        import objc
+        from webview.platforms.cocoa import BrowserView
+
+        def _can_become_key(self):
+            return True
+
+        def _can_become_main(self):
+            return True
+
+        cls = BrowserView.WindowHost
+        sig = objc.typedSelector(b"B@:")  # ObjC method signature: BOOL (self, _cmd)
+        for selector, fn in (
+            (b"canBecomeKeyWindow", _can_become_key),
+            (b"canBecomeMainWindow", _can_become_main),
+        ):
+            try:
+                objc.classAddMethod(cls, selector, sig(fn))
+            except Exception:
+                pass
+        _WINDOW_HOST_KEY_PATCHED = True
+        return True
+    except Exception:
+        return False
+
+
 def _dispatch_ui_after(delay_s: float, callback) -> bool:
     """Run ``callback`` on the Cocoa main thread after ``delay_s`` seconds.
 
     ``AppHelper.callLater`` posts a delayed selector onto the main run loop
-    (thread-safe), so a style-mask commit made in one main-thread callback is
-    processed by AppKit before the follow-up callback runs.  Used for the
-    Step-B ``toggleFullScreen:`` hand-off: macOS snapshots the window's
-    titlebar chrome at the exact moment ``toggleFullScreen:`` is invoked.
+    (thread-safe).  A non-positive delay runs the callback immediately on the
+    main thread (``_dispatch_ui`` — the same main-thread turn) so fullscreen
+    entry can commit the Titled style mask + display and call
+    ``toggleFullScreen:`` with NO visible intermediate titled window sitting
+    on the desktop.
     """
     delay_s = max(0.0, float(delay_s))
+    if delay_s <= 0.0:
+        return _dispatch_ui(callback)
     if sys.platform == "darwin":
         try:
             from PyObjCTools import AppHelper
@@ -337,18 +389,21 @@ def _dispatch_ui_after(delay_s: float, callback) -> bool:
 
 
 class _ShellApi:
-    # Step A (restore the visible native titled chrome synchronously on the
-    # main thread) must commit before Step B invokes toggleFullScreen_: macOS
-    # snaps the window's titlebar/traffic-light state at that instant, and a
-    # window still wearing the chromeless launcher chrome gets a Fullscreen
-    # Space with no top-hover 3-dot titlebar.  The window ALWAYS keeps
-    # NSWindowStyleMaskTitled (never Borderless) — the launcher only hides the
-    # titlebar behind FullSizeContentView + a transparent titlebar.
-    _FULLSCREEN_PREFLIGHT_DELAY_S = 0.05
+    # Step A (turn the borderless launcher card into a real Titled window —
+    # mask, titlebar, traffic lights, makeKeyAndOrderFront, displayIfNeeded)
+    # commits synchronously on the main thread and Step B invokes
+    # toggleFullScreen_ immediately on the SAME main-thread turn (0.0 s — no
+    # visible intermediate titled window paused on the desktop, which showed
+    # as a ghost rectangle behind the fullscreen animation).  The 3-dot
+    # slide-down bar now depends on NOT clobbering AppKit's fullscreen
+    # presentationOptions / menu-bar state (see _set_presentation).
+    _FULLSCREEN_PREFLIGHT_DELAY_S = 0.0
     # Poll interval while waiting for a native Fullscreen Space exit
-    # animation to finish before applying the chromeless launcher chrome.
-    _LAUNCHER_EXIT_POLL_INTERVAL_S = 0.05
-    _LAUNCHER_EXIT_POLL_MAX = 160  # ~8 s safety bound
+    # animation to finish before applying the borderless launcher chrome:
+    # the macOS exit animation takes ~0.5–0.7 s, so poll every 40 ms for up
+    # to ~1.5 s until the NSWindowStyleMaskFullScreen bit (1 << 14) clears.
+    _LAUNCHER_EXIT_POLL_INTERVAL_S = 0.04
+    _LAUNCHER_EXIT_POLL_MAX = 38  # ~1.5 s
 
     # NOTE: the window/controller references MUST stay private (leading
     # underscore).  pywebview's inject_pywebview() walks every public
@@ -365,6 +420,8 @@ class _ShellApi:
         self._window_mode = "launcher"
         self._drag_origin = None
         self._menu_target = None
+        self._resize_edge = None
+        self._resize_frame = None
         # Native fullscreen transitions are async in AppKit: remember an
         # in-flight enter (per window mode) / exit so a duplicate request
         # cannot issue a second toggleFullScreen_ and cancel the first.
@@ -545,25 +602,94 @@ class _ShellApi:
             return False
 
     @staticmethod
+    def _any_window_fullscreen() -> bool:
+        """True when any NSWindow of the app is in a native Fullscreen Space."""
+        if sys.platform != "darwin":
+            return False
+        try:
+            from AppKit import NSApplication, NSWindowStyleMaskFullScreen
+
+            app = NSApplication.sharedApplication()
+            if app is None:
+                return False
+            try:
+                windows = app.windows() or []
+            except Exception:
+                windows = []
+            fullscreen_bit = int(NSWindowStyleMaskFullScreen)
+            for win in windows:
+                try:
+                    if int(win.styleMask()) & fullscreen_bit:
+                        return True
+                except Exception:
+                    continue
+            return False
+        except Exception:
+            return False
+
+    @staticmethod
     def _set_presentation(fullscreen: bool = False) -> None:
-        """Keep AppKit at the standard presentation (NO kiosk flags)."""
+        """Reset AppKit presentation options — ONLY strictly in windowed mode.
+
+        While an NSWindow is in a native Fullscreen Space, AppKit owns
+        ``presentationOptions()`` (``NSApplicationPresentationFullScreen |
+        AutoHideMenuBar | AutoHideDock``).  Calling
+        ``setPresentationOptions_(NSApplicationPresentationDefault)`` (0) in
+        that state WIPES OUT ``AutoHideMenuBar`` / ``FullScreen`` — which
+        kills the top-edge 3-dot menu-bar/titlebar auto-reveal on the first
+        fullscreen entry (it only comes back after Esc -> re-entering
+        fullscreen or an app switch).
+
+        So: if ANY window is in native fullscreen — or the app's current
+        presentationOptions carry the FullScreen bit — DO NOT touch them.
+        In windowed mode, only reset when stale kiosk bits are actually set.
+        """
         if sys.platform != "darwin":
             return
         try:
-            from AppKit import NSApplication, NSApplicationPresentationDefault
-
-            options = NSApplicationPresentationDefault
-            NSApplication.sharedApplication().setPresentationOptions_(options)
-            _direct_log(f"presentation options={int(options)}")
+            from AppKit import (
+                NSApplication,
+                NSApplicationPresentationDefault,
+                NSApplicationPresentationFullScreen,
+            )
+        except Exception:
+            return
+        try:
+            if fullscreen or _ShellApi._any_window_fullscreen():
+                return
+            app = NSApplication.sharedApplication()
+            if app is None:
+                return
+            try:
+                current = int(app.presentationOptions())
+            except Exception:
+                current = 0
+            # Never clear a fullscreen presentation state.
+            if current & int(NSApplicationPresentationFullScreen):
+                return
+            # Windowed + already at default (0): nothing stuck, do not call.
+            if current == int(NSApplicationPresentationDefault):
+                return
+            options = int(NSApplicationPresentationDefault)
+            app.setPresentationOptions_(options)
+            _direct_log(f"presentation options={options}")
         except Exception as exc:
             _direct_log(f"presentation options failed: {exc}")
 
     @staticmethod
     def _show_system_menu_bar(label: str = "") -> None:
-        """Force the macOS menu bar visible (native fullscreen auto-hides it)."""
+        """Force the macOS menu bar visible — NEVER inside a Fullscreen Space.
+
+        ``NSMenu.setMenuBarVisible_(True)`` while a window is in native
+        fullscreen corrupts AppKit's fullscreen menu-bar auto-reveal
+        controller (the top-edge slide-down 3-dot bar stops appearing until
+        Esc + re-entering fullscreen).  Only apply it while windowed.
+        """
         if sys.platform != "darwin":
             return
         try:
+            if _ShellApi._any_window_fullscreen():
+                return
             from AppKit import NSMenu
 
             NSMenu.setMenuBarVisible_(True)
@@ -596,83 +722,110 @@ class _ShellApi:
 
     @staticmethod
     def _apply_launcher_style(native) -> None:
-        """Chromeless Half-Screen Start Page card — Titled mask KEPT ON.
+        """True Borderless (``NSWindowStyleMaskBorderless``, 0) Half-Screen card.
 
-        NEVER switch the macOS NSWindow to ``NSWindowStyleMaskBorderless``.
-        macOS WindowServer only initializes its fullscreen titlebar tracking
-        (``NSToolbarFullScreenWindow``) for windows that are born ``Titled``
-        and never flip in and out of Borderless; toggling Borderless <->
-        Titled broke the registration on the FIRST fullscreen jump, so the
-        3-dot slide-down titlebar only appeared after Esc + re-entering
-        fullscreen.
+        The Half-Screen Start Page is a pure rectangular 1040×680 card:
+        ZERO top white strip, ZERO rounded titlebar, ZERO traffic lights.
+        A Titled window forces a 32pt contentLayoutRect inset (the WKWebView
+        sits below the titlebar) plus macOS's rounded top corners, so the
+        launcher must be genuinely borderless and the WKWebView must fill
+        (0, 0, width, height) edge-to-edge.
 
-        The card therefore LOOKS chromeless while the native frame stays
-        intact:
-          * mask = ``Titled | Closable | Miniaturizable | FullSizeContentView``
-            (the card is fixed-size, so ``Resizable`` is cleared; the
-            full-size content-view bit lets the webview fill the whole
-            1040×680 frame, exactly like the old borderless card),
-          * transparent titlebar + hidden title text,
-          * all three traffic lights hidden,
-          * not movable by window background (the HTML drag strip owns drag).
+        Keyboard input stays intact: pywebview's cocoa backend subclasses
+        NSWindow (``BrowserView.WindowHost`` -> ``canBecomeKeyWindow``) — the
+        window is created with ``frameless=True`` for the Half-Screen Start
+        Page, so ``<input>`` fields (e.g. the "New Project" name) stay typable
+        on the borderless window.
 
-        Keyboard input stays intact: the window remains a real Titled NSWindow
-        (pywebview's ``BrowserView.WindowHost`` overrides
-        ``canBecomeKeyWindow``), so ``<input>`` fields stay typable.
+        The FIRST fullscreen entry is NOT done from this mask: see
+        ``_prepare_fullscreen_chrome`` — it turns the borderless window into a
+        real Titled window IN WINDOWED SPACE (mask, opaque titlebar, traffic
+        lights, WKWebView re-framed, makeKeyAndOrderFront, displayIfNeeded)
+        and only calls ``toggleFullScreen:`` ~150 ms later, after the
+        WindowServer has registered the real titlebar container.
 
-        The Full-Screen Start Page takes the workspace style instead (see
-        ``enter_launcher_window``) so its real native titlebar is present.
+        Never applied inside a Fullscreen Space (the mask must only change
+        once the exit animation has completed — see ``_finish_launcher_restore``).
         """
         if native is None:
             return
+        # Never apply the launcher chrome inside a Fullscreen Space — the
+        # mask must only change once the exit animation has completed
+        # (see _finish_launcher_restore).
         try:
-            # Never apply the launcher chrome inside a Fullscreen Space — the
-            # mask must only change once the exit animation has completed
-            # (see _finish_launcher_restore).
-            try:
-                from AppKit import NSWindowStyleMaskFullScreen as _fullscreen
+            from AppKit import NSWindowStyleMaskFullScreen as _fullscreen
 
-                if int(native.styleMask()) & int(_fullscreen):
-                    _direct_log("launcher style deferred: still in native fullscreen")
-                    return
-            except Exception:
-                pass
-            try:
-                from AppKit import (
-                    NSWindowStyleMaskClosable,
-                    NSWindowStyleMaskFullSizeContentView,
-                    NSWindowStyleMaskMiniaturizable,
-                    NSWindowStyleMaskTitled,
-                    NSWindowTitleHidden,
-                )
-            except Exception:
+            if int(native.styleMask()) & int(_fullscreen):
+                _direct_log("launcher style deferred: still in native fullscreen")
                 return
+        except Exception:
+            pass
+        try:
+            from AppKit import NSWindowStyleMaskBorderless as _borderless
+        except Exception:
+            try:
+                from AppKit import NSBorderlessWindowMask as _borderless
+            except Exception:
+                _borderless = 0
 
-            # Titled stays ON; FullSizeContentView lets the webview fill the
-            # whole 1040×680 frame behind the (invisible) titlebar strip.
-            mask = (
-                int(NSWindowStyleMaskTitled)
-                | int(NSWindowStyleMaskClosable)
-                | int(NSWindowStyleMaskMiniaturizable)
-                | int(NSWindowStyleMaskFullSizeContentView)
-            )
-            native.setStyleMask_(mask)
-            try:
-                native.setTitle_("AIoScout")
-                native.setTitlebarAppearsTransparent_(True)
-                native.setTitleVisibility_(int(NSWindowTitleHidden))
-                native.setMovableByWindowBackground_(False)
-            except Exception:
-                pass
+        # Borderless (int 0): no native titlebar strip, no rounded top
+        # corners, no traffic lights — the WKWebView fills the entire
+        # 1040×680 frame from y=0.
+        try:
+            native.setStyleMask_(int(_borderless))
+        except Exception:
+            pass
+        try:
+            native.setTitle_("AIoScout")
+        except Exception:
+            pass
+        try:
+            native.setTitlebarAppearsTransparent_(False)
+        except Exception:
+            pass
+        try:
             native.setOpaque_(True)
+        except Exception:
+            pass
+        try:
             native.setHasShadow_(True)
-            _ShellApi._apply_titlebar_appearance(native)
-            _ShellApi._set_standard_window_buttons(native, False)
-            try:
-                native.displayIfNeeded()
-            except Exception:
-                pass
-            _ShellApi._refresh_content_layout(native)
+        except Exception:
+            pass
+        _ShellApi._apply_titlebar_appearance(native)
+        _ShellApi._set_standard_window_buttons(native, False)
+        # Square corners: macOS 11+ WindowServer rounds titled windows, and
+        # the borderless card must stay a pure 0.0-radius rectangle.  Zero the
+        # contentView (and its superview, when present) CALayer corner radius
+        # and clip to bounds.
+        try:
+            view = native.contentView()
+            if view is not None:
+                view.setWantsLayer_(True)
+                layer = view.layer()
+                if layer is not None:
+                    layer.setCornerRadius_(0.0)
+                    layer.setMasksToBounds_(True)
+                try:
+                    superview = view.superview()
+                    if superview is not None:
+                        superview.setWantsLayer_(True)
+                        slayer = superview.layer()
+                        if slayer is not None:
+                            slayer.setCornerRadius_(0.0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            layer = native.layer()
+            if layer is not None:
+                layer.setCornerRadius_(0.0)
+        except Exception:
+            pass
+        # Content view (the WKWebView) fills the whole borderless window.
+        _ShellApi._fill_content_view(native)
+        try:
+            native.displayIfNeeded()
         except Exception:
             pass
 
@@ -773,19 +926,192 @@ class _ShellApi:
                 pass
 
     @staticmethod
+    def _fill_content_view(native) -> None:
+        """Make the content view (the WKWebView) fill the window edge-to-edge.
+
+        For the borderless Half-Screen card the contentLayoutRect equals the
+        full window frame, so the WKWebView must sit at (0, 0, width, height)
+        with a 0 top inset (no 32pt titlebar strip, no rounded corners).
+        Sizes both the content view and any subview of a wrapper content view
+        to the full window bounds and forces an immediate layout pass.
+        """
+        if native is None:
+            return
+        try:
+            from AppKit import NSMakeRect, NSViewHeightSizable, NSViewWidthSizable
+
+            view = native.contentView()
+            if view is None:
+                return
+            frame = native.frame()
+            full = NSMakeRect(0, 0, frame.size.width, frame.size.height)
+            mask = int(NSViewWidthSizable) | int(NSViewHeightSizable)
+            try:
+                view.setAutoresizingMask_(mask)
+            except Exception:
+                pass
+            try:
+                view.setFrame_(full)
+            except Exception:
+                pass
+            try:
+                bounds = view.bounds()
+                for sub in (view.subviews() or []):
+                    try:
+                        sub.setAutoresizingMask_(mask)
+                    except Exception:
+                        pass
+                    try:
+                        sub.setFrame_(bounds)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            try:
+                view.setNeedsLayout_(True)
+                view.layoutSubtreeIfNeeded()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    @staticmethod
     def _refresh_content_layout(native) -> None:
         """Force AppKit to re-layout after a style-mask change so the webview
         sits cleanly \u2014 never overlapping #btnReturnHome \u2014 under the
-        restored native titlebar."""
+        restored native titlebar; the WKWebView is re-framed to
+        ``contentView.bounds()`` (content BELOW the titlebar, 0 overlap)."""
         if native is None:
             return
         try:
             view = native.contentView()
             if view is not None:
+                try:
+                    bounds = view.bounds()
+                    for sub in (view.subviews() or []):
+                        try:
+                            sub.setFrame_(bounds)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
                 view.setNeedsLayout_(True)
                 view.layoutSubtreeIfNeeded()
         except Exception:
             pass
+
+    @staticmethod
+    def _sync_pywebview_frameless(window, frameless: bool) -> None:
+        """Keep pywebview's own ``frameless`` flag in sync with the chrome.
+
+        ``create_window(frameless=True)`` leaves ``Window.frameless`` AND the
+        Cocoa ``BrowserView.frameless`` attr True for the whole session;
+        pywebview's delegate hooks (easy-drag, fullscreen handling) read it
+        and treat the window as frameless.  When the NSWindow flips to a real
+        Titled window for Workspace (and back to borderless for Home) both
+        pywebview-side flags must follow so pywebview treats it as a normal
+        titled window.
+        """
+        if window is None:
+            return
+        try:
+            window.frameless = bool(frameless)
+        except Exception:
+            pass
+        try:
+            from webview.platforms.cocoa import BrowserView
+
+            uid = getattr(window, "uid", None)
+            instances = getattr(BrowserView, "instances", None)
+            inst = None
+            if isinstance(instances, dict):
+                if uid is not None:
+                    inst = instances.get(uid)
+                if inst is None and len(instances) == 1:
+                    inst = next(iter(instances.values()))
+            if inst is not None:
+                inst.frameless = bool(frameless)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _disable_webview_element_fullscreen(window) -> bool:
+        """Disable WKWebView HTML5 Element Fullscreen (``fullScreenEnabled``).
+
+        A page calling ``document.documentElement.requestFullscreen()`` makes
+        WebKit spawn its own ``WKFullScreenWindowController`` — a SECOND
+        chromeless video-style fullscreen window that shows as a ghost
+        rectangle behind the real window during transitions AND blocks the
+        native 3-dot slide-down titlebar until the user presses Esc.  All
+        fullscreen transitions must go exclusively through the native Cocoa
+        NSWindow, so flip ``fullScreenEnabled`` off on the WKWebView's
+        configuration preferences.
+
+        Runs on the Cocoa main thread; idempotent.
+        """
+        if sys.platform != "darwin" or window is None:
+            return False
+
+        def _apply() -> None:
+            try:
+                if getattr(window, "_aioscout_fs_disabled", False):
+                    return
+                wv = None
+                try:
+                    from webview.platforms.cocoa import BrowserView
+
+                    uid = getattr(window, "uid", None)
+                    instances = getattr(BrowserView, "instances", None)
+                    inst = None
+                    if isinstance(instances, dict):
+                        inst = instances.get(uid) if uid is not None else None
+                        if inst is None and len(instances) == 1:
+                            inst = next(iter(instances.values()))
+                    if inst is not None:
+                        wv = getattr(inst, "webview", None)
+                except Exception:
+                    wv = None
+                if wv is None:
+                    # After the page loads pywebview sets contentView = WKWebView.
+                    native = getattr(window, "native", None) or getattr(window, "_window", None)
+                    try:
+                        content = native.contentView() if native is not None else None
+                    except Exception:
+                        content = None
+                    if content is not None and hasattr(content, "configuration"):
+                        wv = content
+                if wv is None:
+                    return
+                config = wv.configuration()
+                prefs = config.preferences() if config is not None else None
+                if prefs is None:
+                    return
+                # WKPreferences SPI (WebKit): stop element fullscreen spawning
+                # a competing WKFullScreenWindowController.
+                try:
+                    prefs.setValue_forKey_(False, "fullScreenEnabled")
+                except Exception:
+                    pass
+                # macOS 12+ public API — same switch, belt and braces.
+                try:
+                    if prefs.respondsToSelector_("setElementFullscreenEnabled:"):
+                        prefs.setElementFullscreenEnabled_(False)
+                except Exception:
+                    pass
+                try:
+                    prefs.setValue_forKey_(False, "elementFullscreenEnabled")
+                except Exception:
+                    pass
+                try:
+                    window._aioscout_fs_disabled = True
+                except Exception:
+                    pass
+                _direct_log("WKWebView element fullscreen disabled (fullScreenEnabled=False)")
+            except Exception as exc:
+                _direct_log(f"WKWebView fullscreen disable failed: {exc}")
+
+        _dispatch_ui(_apply)
+        return True
 
     @staticmethod
     def _ensure_fullscreen_primary_behavior(native) -> None:
@@ -807,31 +1133,44 @@ class _ShellApi:
 
     @staticmethod
     def _prepare_fullscreen_chrome(native) -> bool:
-        """Step A — synchronously restore the visible native titled chrome.
+        """Step A — turn the borderless launcher card into a REAL Titled
+        window in WINDOWED space, before the deferred fullscreen toggle.
 
-        The window is NEVER borderless on macOS: it is born ``Titled`` and the
-        Half-Screen Launcher only hides the titlebar behind
-        ``FullSizeContentView`` + a transparent titlebar (see
-        ``_apply_launcher_style``).  Before the FIRST native fullscreen jump,
-        this pre-flight puts the window back into the real titled chrome while
-        it is still windowed:
+        The Half-Screen Start Page is truly ``NSWindowStyleMaskBorderless``
+        (no titlebar strip / rounded corners).  macOS only builds the
+        slide-down fullscreen 3-dot titlebar (``NSToolbarFullScreenWindow``)
+        when ``toggleFullScreen:`` is invoked on a window whose titlebar
+        container is already a real, visible titled window in a windowed
+        Space — so this pre-flight, on the Cocoa main thread while still
+        windowed, does:
 
           * ``setPresentationOptions_(NSApplicationPresentationDefault)``
-            (0 — no stuck AutoHideMenuBar/HideMenuBar flags),
+            ONLY when strictly windowed (never while in fullscreen — that
+            would wipe AppKit's AutoHideMenuBar / FullScreen presentation
+            state and kill the top-edge 3-dot reveal),
           * styleMask = ``Titled | Closable | Miniaturizable | Resizable``
-            (``FullSizeContentView`` CLEARED, ``FullScreen`` preserved if the
-            window is somehow already in a Fullscreen Space — e.g. an
-            unmasked/borderless mask is repaired IN PLACE),
-          * opaque titlebar + ``NSWindowTitleVisible``,
+            (``15``; ``FullSizeContentView`` cleared; if the window is somehow
+            already in ``NSWindowStyleMaskFullScreen`` the mask is repaired
+            IN PLACE keeping ``FullScreen`` set),
+          * opaque titlebar + ``NSWindowTitleVisible`` + ``setHasShadow_(True)``,
           * ``collectionBehavior`` includes ``FullScreenPrimary``,
           * re-query the three standard window buttons AFTER ``setStyleMask_``
             and unhide + enable each traffic light,
-          * ``displayIfNeeded()``.
+          * re-frame the WKWebView to ``contentView.bounds()``,
+          * ``makeKeyAndOrderFront_`` + ``displayIfNeeded()``.
 
-        Runs on the Cocoa main thread BEFORE the caller schedules
-        ``toggleFullScreen:`` (Step B, via ``_enter_native_fullscreen``).
+        NO frame resize / ``setFrame_display_`` here: the window is kept at
+        its current centered 1040×680 frame (no jump-resize, no visible
+        28pt titled box sitting on the desktop).  Step B
+        (``_enter_native_fullscreen``) then calls ``toggleFullScreen:``
+        immediately on the SAME main-thread turn
+        (``_FULLSCREEN_PREFLIGHT_DELAY_S = 0.0``).
 
-        Returns True when the window was already in native FullScreen.
+        Returns True when the window was already in native FullScreen — in
+        that case the caller must NOT toggle fullscreen again (e.g. the
+        user clicked [⛶] Full Screen on the Launcher and then opened a
+        project: the window is already in the native Fullscreen Space and
+        stays there smoothly).
         """
         if native is None:
             return False
@@ -871,7 +1210,7 @@ class _ShellApi:
             | int(NSWindowStyleMaskResizable)
         ) & ~_full_size_bit
         if in_fullscreen:
-            # Edge case: the window somehow enters a Fullscreen Space with a
+            # Edge case: the window somehow entered a Fullscreen Space with a
             # chrome-less / borderless mask.  Repair the mask IN PLACE, keeping
             # FullScreen set (clearing it here would break the macOS Space).
             repaired = (current | titled | fullscreen_bit) & ~_full_size_bit
@@ -889,27 +1228,37 @@ class _ShellApi:
             native.setTitlebarAppearsTransparent_(False)
             native.setTitleVisibility_(int(NSWindowTitleVisible))
             native.setMovableByWindowBackground_(False)
+            native.setHasShadow_(True)
         except Exception:
             pass
         _ShellApi._ensure_fullscreen_primary_behavior(native)
         # Re-query AFTER setStyleMask_ — AppKit may replace the button views
         # when the style mask changes — and show + enable each traffic light.
         _ShellApi._set_standard_window_buttons(native, True)
+        # Re-frame the WKWebView to contentView.bounds() and bring the window
+        # to front + force a display pass.  Do NOT jump-resize / re-apply the
+        # frame here (no visible titled box paused on the desktop).
+        _ShellApi._refresh_content_layout(native)
+        try:
+            native.makeKeyAndOrderFront_(None)
+        except Exception:
+            pass
         try:
             native.displayIfNeeded()
         except Exception:
             pass
-        _ShellApi._refresh_content_layout(native)
         return in_fullscreen
 
     def _enter_native_fullscreen(self, native) -> None:
-        """Step A + Step B: titled chrome NOW, ``toggleFullScreen:`` next tick.
+        """Step A + Step B on the same main-thread turn.
 
-        Step A (``_prepare_fullscreen_chrome``) commits synchronously on the
-        Cocoa main thread.  Step B is deferred one main-runloop beat
-        (``_FULLSCREEN_PREFLIGHT_DELAY_S``) so AppKit has processed the
-        style-mask change before it snapshots the window for the new
-        Fullscreen Space.
+        Step A (``_prepare_fullscreen_chrome``) commits the Titled mask,
+        traffic lights, FullScreenPrimary behavior and a display pass
+        synchronously on the Cocoa main thread while still windowed; Step B
+        invokes ``toggleFullScreen:`` right after
+        (``_FULLSCREEN_PREFLIGHT_DELAY_S = 0.0`` → ``_dispatch_ui`` runs the
+        callback on the SAME main-thread turn).  No 150 ms desktop pause, no
+        resized titled box visible behind the fullscreen animation.
         """
         mode = self._window_mode
         if self._fullscreen_enter_mode == mode:
@@ -941,14 +1290,14 @@ class _ShellApi:
         )
 
     def _commit_fullscreen_toggle(self, native, expected_mode: str) -> None:
-        """Step B — invoke ``toggleFullScreen:`` after the Step-A commit.
+        """Step B — invoke ``toggleFullScreen:`` right after the Step-A commit.
 
-        Runs on the Cocoa main thread one main-runloop beat later.  Skips the
-        toggle if a newer window transition superseded/invalidated this
-        request or if the window is already in native FullScreen.  Never
-        toggles while the chromeless launcher chrome (FullSizeContentView) is
-        still active: that would snapshot a titlebar-less window for the
-        Fullscreen Space.
+        Runs on the Cocoa main thread on the same turn as Step A (delay 0.0).
+        Skips the toggle if a newer window transition superseded/invalidated
+        this request or if the window is already in native FullScreen.  Never
+        toggles while the borderless launcher mask (no ``Titled`` bit) is
+        active: that would snapshot a titlebar-less window for the Fullscreen
+        Space.
         """
         if native is None or self._fullscreen_enter_mode != expected_mode:
             return
@@ -956,15 +1305,12 @@ class _ShellApi:
             self._fullscreen_enter_mode = None
             return
         try:
-            from AppKit import (
-                NSWindowStyleMaskFullScreen,
-                NSWindowStyleMaskFullSizeContentView,
-            )
+            from AppKit import NSWindowStyleMaskFullScreen, NSWindowStyleMaskTitled
 
             mask = int(native.styleMask())
-            if mask & int(NSWindowStyleMaskFullSizeContentView):
-                # The chromeless launcher chrome was re-applied after Step A
-                # (e.g. Home clicked during the pre-flight beat).  Re-run
+            if not (mask & int(NSWindowStyleMaskTitled)):
+                # The borderless launcher chrome was re-applied after Step A
+                # (e.g. Home clicked during the pre-flight delay).  Re-run
                 # Step A synchronously and re-defer Step B instead of toggling.
                 self._fullscreen_enter_mode = None
                 self._enter_native_fullscreen(native)
@@ -1148,8 +1494,9 @@ class _ShellApi:
     def _configure_native_window(self, window: "webview.Window") -> bool:
         """Apply the Launcher's native window style.
 
-        Half-Screen Start Page -> chromeless card (Titled + FullSizeContentView,
-        transparent titlebar, hidden traffic lights); Full-Screen Start Page ->
+        Half-Screen Start Page -> true borderless 1040×680 card (no titlebar
+        strip, no rounded corners, no traffic lights; frameless=True so
+        pywebview keeps keyboard input working); Full-Screen Start Page ->
         the real native titled window (same as the workspace).
         """
         if sys.platform != "darwin":
@@ -1158,11 +1505,15 @@ class _ShellApi:
         if native is None:
             return False
         full_page = self._start_page_fullscreen()
+        _patch_pywebview_window_host()
+        self._disable_webview_element_fullscreen(window)
 
         def _apply() -> None:
             if full_page:
+                self._sync_pywebview_frameless(window, False)
                 self._apply_workspace_style(native)
             else:
+                self._sync_pywebview_frameless(window, True)
                 self._apply_launcher_style(native)
             self._log_window_state("Launcher")
 
@@ -1241,10 +1592,14 @@ class _ShellApi:
             x = sx + max(0, (sw - width) // 2)
             y = sy + max(0, (sh - height) // 2)
             if self._set_native_frame(native, x, y, width, height):
+                # Keep the WKWebView filling the resized borderless window
+                # (0 top inset, edge-to-edge).
+                _ShellApi._fill_content_view(native)
                 return True
             try:
                 window.resize(width, height)
                 window.move(x, self._pywebview_top_y(y, height))
+                _ShellApi._fill_content_view(native)
                 return True
             except Exception:
                 pass
@@ -1255,16 +1610,19 @@ class _ShellApi:
         return False
 
     def _finish_launcher_restore(self, _attempt: int = 0) -> None:
-        """Apply the chromeless Launcher card once any Fullscreen Space exit
+        """Apply the borderless Launcher card once any Fullscreen Space exit
         has finished.
 
         The style mask must not change while ``NSWindowStyleMaskFullScreen``
-        is still set (it breaks macOS Spaces), so if the exit animation is
-        still running (the FullScreen bit is still set) wait for it — the
-        native NSWindowDidExitFullScreen notification and this bounded poll
-        both converge here — and only then apply the launcher chrome
-        (FullSizeContentView + transparent titlebar + hidden traffic lights,
-        ``Titled`` stays ON) and recenter the 1040×680 card.
+        (bit ``1 << 14``) is still set (it breaks macOS Spaces).  The native
+        exit animation takes ~0.5–0.7 s, so poll on the main thread every
+        ~40 ms (up to ~1.5 s) until the bit clears — the
+        NSWindowDidExitFullScreen notification and this poll both converge
+        here.  THE MOMENT the bit reads 0: immediately switch to
+        ``NSWindowStyleMaskBorderless`` (mask 0, hidden traffic lights, the
+        WKWebView stretched to (0, 0, 1040, 680)), recenter the 1040×680 card
+        and keep the window key (``makeKeyAndOrderFront_``) so ``<input>``
+        typing keeps working; pywebview's frameless flag returns to True.
         """
         window = self._window
         if window is None:
@@ -1286,7 +1644,7 @@ class _ShellApi:
                     in_fullscreen = False
                 if in_fullscreen:
                     # Still inside the Fullscreen Space (exit animation
-                    # running): never strip Titled here.  Poll until the bit
+                    # running): never change the mask here.  Poll until the bit
                     # clears; the exit notification also re-enters.
                     if _attempt < self._LAUNCHER_EXIT_POLL_MAX:
                         _dispatch_ui_after(
@@ -1298,6 +1656,7 @@ class _ShellApi:
                     return
             self._fullscreen_exit_mode = None
             self._fullscreen_enter_mode = None
+            self._sync_pywebview_frameless(window, True)
             self._apply_launcher_style(native)
             self._center_launcher_frame(native, window, 1040, 680)
             self._log_window_state("Launcher")
@@ -1306,14 +1665,22 @@ class _ShellApi:
 
     def on_window_entered_fullscreen(self) -> None:
         """windowDidEnterFullScreen_: transition settled — ensure the native
-        traffic lights remain."""
+        traffic lights remain (for BOTH workspace and launcher fullscreen).
+
+        Never calls ``NSMenu.setMenuBarVisible_`` here: doing so inside a
+        native Fullscreen Space corrupts AppKit's menu-bar/titlebar
+        auto-reveal controller (top-edge 3-dot bar stops appearing until Esc
+        + re-entering fullscreen).
+        """
         self._fullscreen_enter_mode = None
         self._fullscreen_exit_mode = None
-        if self._window_mode != "workspace" or self._window is None:
+        window = self._window
+        if window is None:
             return
-        native = getattr(self._window, "native", None) or getattr(self._window, "_window", None)
+        native = getattr(window, "native", None) or getattr(window, "_window", None)
         if native is None:
             return
+        label = "Workspace" if self._window_mode == "workspace" else "Launcher"
 
         def _apply() -> None:
             for button_index in (0, 1, 2):
@@ -1324,8 +1691,7 @@ class _ShellApi:
                         button.setEnabled_(True)
                 except Exception:
                     pass
-            self._show_system_menu_bar("workspace fullscreen")
-            self._log_window_state("Workspace")
+            self._log_window_state(label)
 
         _dispatch_ui(_apply)
 
@@ -1373,6 +1739,7 @@ class _ShellApi:
             if self._window_mode == "workspace":
                 self._fullscreen_enter_mode = None
                 self._fullscreen_exit_mode = None
+                self._sync_pywebview_frameless(window, False)
                 self._apply_workspace_style(native)
                 for button_index in (0, 1, 2):
                     try:
@@ -1402,10 +1769,16 @@ class _ShellApi:
             self._set_presentation(False)
             native = getattr(window, "native", None) or getattr(window, "_window", None)
             if sys.platform == "darwin" and native is not None:
-                # Step A (synchronous titled chrome on the main thread) then
-                # Step B (deferred toggleFullScreen_) so macOS snapshots a
-                # real Titled frame with visible traffic lights when it
-                # creates the Fullscreen Space.
+                # Belt and braces: no WKWebView HTML5 element fullscreen may
+                # compete with the native NSWindow fullscreen transition.
+                self._disable_webview_element_fullscreen(window)
+                _patch_pywebview_window_host()
+                # Flip pywebview's own frameless flag first so its Cocoa
+                # delegate treats the window as a normal titled window.
+                self._sync_pywebview_frameless(window, False)
+                # Step A (synchronous Titled chrome on the main thread) then
+                # Step B (toggleFullScreen_ on the same main-thread turn) —
+                # no desktop pause, no visible intermediate titled box.
                 self._enter_native_fullscreen(native)
                 # windowDidEnterFullScreen_ fires events.maximized, which
                 # logs the settled FullScreen=True state (proof line).
@@ -1441,12 +1814,19 @@ class _ShellApi:
 
         def _apply() -> None:
             self._set_presentation(False)
-            try:
-                window.restore()
-            except Exception:
-                pass
+            # On macOS pywebview's restore() (deminiaturize_) must NOT run
+            # while in a native Fullscreen Space: it zooms/resizes the window
+            # frame right before toggleFullScreen_ and leaves a second
+            # shifting rectangle (ghost block) behind the exit animation.
+            if sys.platform != "darwin":
+                try:
+                    window.restore()
+                except Exception:
+                    pass
             native = getattr(window, "native", None) or getattr(window, "_window", None)
             if sys.platform == "darwin" and native is not None:
+                self._disable_webview_element_fullscreen(window)
+                _patch_pywebview_window_host()
                 in_fullscreen = False
                 try:
                     from AppKit import NSWindowStyleMaskFullScreen
@@ -1459,8 +1839,9 @@ class _ShellApi:
                 if full_page:
                     # Full-screen Start Page: same presentation as the
                     # workspace (menu bar / Dock auto-hide, traffic lights).
-                    # Step A restores the Titled frame BEFORE the deferred
-                    # toggleFullScreen_ (Step B).
+                    # Step A restores the Titled frame in windowed space
+                    # BEFORE the deferred toggleFullScreen_ (Step B).
+                    self._sync_pywebview_frameless(window, False)
                     self._enter_native_fullscreen(native)
                     self._log_window_state("Launcher")
                     return
@@ -1484,8 +1865,9 @@ class _ShellApi:
                     )
                     return
                 # A queued Step-B enter toggle for this mode is now stale: the
-                # window goes back to the chromeless launcher card instead.
+                # window goes back to the borderless launcher card instead.
                 self._fullscreen_enter_mode = None
+                self._sync_pywebview_frameless(window, True)
                 self._apply_launcher_style(native)
                 self._center_launcher_frame(native, window, width, height)
                 self._log_window_state("Launcher")
@@ -1499,17 +1881,23 @@ class _ShellApi:
         return True
 
     def toggle_fullscreen(self) -> bool:
-        """Ctrl+Cmd+F / View > Toggle Full Screen."""
+        """Ctrl+Cmd+F / View > Toggle Full Screen / Launcher [⛶].
+
+        NEVER changes ``self._window_mode``: a Launcher Start Page stays
+        "launcher" (toggling [⛶] only flips native fullscreen — the exit
+        path must return to the Borderless 1040×680 card, not the Workspace
+        titled style), a Workspace project stays "workspace".
+        """
         window = self._window
         if window is None:
             return False
-        if self._window_mode == "launcher":
-            return self.enter_workspace_window()
-        self._window_mode = "workspace"
 
         def _apply() -> None:
             native = getattr(window, "native", None) or getattr(window, "_window", None)
             if sys.platform == "darwin" and native is not None:
+                self._disable_webview_element_fullscreen(window)
+                _patch_pywebview_window_host()
+                in_fullscreen = False
                 try:
                     from AppKit import NSWindowStyleMaskFullScreen
 
@@ -1519,9 +1907,25 @@ class _ShellApi:
                 except Exception:
                     in_fullscreen = False
                 if in_fullscreen:
-                    # Toggling OFF: leave the native Fullscreen Space; the
-                    # exit notification re-applies the titled workspace style.
+                    # Toggling OFF: leave the native Fullscreen Space.
                     self._fullscreen_enter_mode = None
+                    if self._window_mode == "launcher":
+                        # Start Page stays "launcher": _finish_launcher_restore
+                        # strips Titled back to Borderless 1040×680 once the
+                        # FullScreen bit clears (never the Workspace style).
+                        if self._fullscreen_exit_mode != "launcher":
+                            self._fullscreen_exit_mode = "launcher"
+                            try:
+                                native.toggleFullScreen_(None)
+                            except Exception:
+                                pass
+                        _dispatch_ui_after(
+                            self._LAUNCHER_EXIT_POLL_INTERVAL_S,
+                            lambda: self._finish_launcher_restore(0),
+                        )
+                        return
+                    # Workspace: the exit notification re-applies the titled
+                    # workspace style.
                     if self._fullscreen_exit_mode != "workspace":
                         self._fullscreen_exit_mode = "workspace"
                         try:
@@ -1531,8 +1935,10 @@ class _ShellApi:
                     return
                 try:
                     # Toggling ON: Step A (synchronous titled chrome) then
-                    # Step B (deferred toggleFullScreen_), exactly like the
-                    # Launcher -> Workspace transition.
+                    # Step B (toggleFullScreen_ on the same main-thread turn),
+                    # keeping _window_mode unchanged (launcher Start Page ->
+                    # native Fullscreen Start Page; workspace -> fullscreen).
+                    self._sync_pywebview_frameless(window, False)
                     self._enter_native_fullscreen(native)
                     return
                 except Exception:
@@ -1616,15 +2022,75 @@ class _ShellApi:
         return True
 
     def begin_window_resize(self, edge: str = "e") -> bool:
-        """No-op: the Launcher window is fixed-size (not resizable) by design.
+        """Capture the Launcher's frame for an HTML resize-grip drag."""
+        if self._window_mode != "launcher" or self._window is None:
+            return False
+        if sys.platform != "darwin":
+            return False
+        window = self._window
+        native = getattr(window, "native", None) or getattr(window, "_window", None)
+        if native is None or not hasattr(native, "frame"):
+            return False
+        self._resize_edge = str(edge or "e").lower()
+        self._resize_frame = None
 
-        Kept so an older shell build's resize grips cannot change the frame.
-        """
-        return False
+        def _capture() -> None:
+            try:
+                frame = native.frame()
+                self._resize_frame = (
+                    int(frame.origin.x),
+                    int(frame.origin.y),
+                    int(frame.size.width),
+                    int(frame.size.height),
+                )
+            except Exception:
+                self._resize_frame = None
+
+        _dispatch_ui(_capture)
+        return True
 
     def window_resize_to(self, dx=0, dy=0) -> bool:
-        """No-op: the Launcher window is fixed-size (not resizable) by design."""
-        return False
+        """Resize the Launcher from cumulative pointer deltas (top-origin).
+
+        Deltas are measured from the pointer-down point; the 960×640 minimum
+        size is enforced here, not by pywebview.  The top edge stays anchored
+        for the "s" (bottom) grip.
+        """
+        if self._window_mode != "launcher" or self._window is None:
+            return False
+        if self._resize_frame is None:
+            return False
+        try:
+            offset_x = int(float(dx or 0))
+            offset_y = int(float(dy or 0))
+        except Exception:
+            return False
+        edge = self._resize_edge or "e"
+        window = self._window
+
+        def _apply() -> None:
+            frame = self._resize_frame
+            if frame is None:
+                return
+            x, y, width, height = frame
+            min_width, min_height = 960, 640
+            if "e" in edge:
+                width = max(min_width, width + offset_x)
+            if "w" in edge:
+                new_width = max(min_width, width - offset_x)
+                x += width - new_width
+                width = new_width
+            if "n" in edge:
+                height = max(min_height, height - offset_y)
+            if "s" in edge:
+                new_height = max(min_height, height + offset_y)
+                y += height - new_height
+                height = new_height
+            native = getattr(window, "native", None) or getattr(window, "_window", None)
+            _ShellApi._set_native_frame(native, x, y, width, height)
+
+        _dispatch_ui(_apply)
+        return True
 
     def request_reflow(self, reason: str = "") -> bool:
         if self._window is None:
@@ -1914,13 +2380,20 @@ def _run_direct_ui() -> None:
 
     The only js_api surface is the quit hook; all data/layout flows over HTTP
     and the in-app #fsBrowserModal (no native dialogs for picking folders).
-    On macOS the NSWindow is ALWAYS created with the native Titled frame
-    (frameless=False) so AppKit initializes native fullscreen titlebar/menu
-    tracking from birth; the Half-Screen Start Page looks chromeless via
-    FullSizeContentView + a transparent titlebar + hidden traffic lights
-    (see ``_apply_launcher_style``).  The Workspace shows the real macOS
-    traffic lights / Windows min-max-close in a native titlebar strip ABOVE
-    the webview, never over the HTML toolbar.
+    The Half-Screen Start Page is created ``frameless=True`` and styled
+    ``NSWindowStyleMaskBorderless`` (0): a pure 1040×680 rectangle where the
+    WKWebView fills the whole window from y=0 (no titlebar strip, no rounded
+    corners, no traffic lights; pywebview's ``WindowHost`` keeps keyboard
+    input working).  Entering Workspace flips the window to a real Titled
+    window IN WINDOWED SPACE (mask 15, traffic lights, WKWebView re-framed,
+    makeKeyAndOrderFront + displayIfNeeded) and calls ``toggleFullScreen:``
+    ~150 ms later, so macOS gives the first fullscreen entry its slide-down
+    3-dot titlebar.  WKWebView HTML5 Element Fullscreen is disabled on the
+    web view's preferences (``fullScreenEnabled=False``) so WebKit never
+    spawns a competing ``WKFullScreenWindowController`` — the native Cocoa
+    NSWindow is the only fullscreen surface.  The Workspace shows the real
+    macOS traffic lights / Windows min-max-close in a native titlebar strip
+    ABOVE the webview.
     """
     _raise_fd_limit()
     from record_controller import RecordController
@@ -1956,17 +2429,20 @@ def _run_direct_ui() -> None:
 
     shell_api = _ShellApi(controller)
     menu = []
-    # macOS: ALWAYS create the NSWindow with frameless=False.  pywebview's
-    # frameless flag sticks on BrowserView.frameless and a frameless/borderless
-    # NSWindow breaks AppKit's first fullscreen titlebar tracking (the 3-dot
-    # slide-down titlebar only appeared after Esc + re-entering fullscreen).
-    # The Half-Screen Start Page is made chromeless on load via
-    # FullSizeContentView + transparent titlebar + hidden traffic lights while
-    # NSWindowStyleMaskTitled stays ON (see _apply_launcher_style).  Windows /
-    # Linux keep the frameless Half-Screen card (chrome is managed by
-    # _winforms_apply_mode / GWL_STYLE).
+    # macOS: make pywebview's NSWindow subclass key/main-capable even when
+    # borderless (the Half-Screen Start Page is NSWindowStyleMaskBorderless 0).
+    _patch_pywebview_window_host()
+    # Startup frame: frameless=True ONLY for the Half-Screen Start Page — a
+    # true NSWindowStyleMaskBorderless (0) 1040×680 card with the WKWebView
+    # filling the whole window from y=0 (frameless=True also keeps
+    # pywebview's WindowHost key-capable, so <input> typing works).  A
+    # Full-Screen Start Page is created with frameless=False (Titled at
+    # birth).  The first Workspace entry flips frameless=False + Titled
+    # chrome in windowed space BEFORE the deferred toggleFullScreen_ (see
+    # _prepare_fullscreen_chrome), so the 3-dot titlebar appears on the first
+    # fullscreen entry.  Windows/Linux keep the frameless Half-Screen card
+    # (chrome is managed by _winforms_apply_mode / GWL_STYLE).
     launch_fullscreen = shell_api._start_page_fullscreen()
-    create_frameless = False if sys.platform == "darwin" else (not launch_fullscreen)
     window = webview.create_window(
         "AIoScout",
         f"http://127.0.0.1:{port}/",
@@ -1974,7 +2450,7 @@ def _run_direct_ui() -> None:
         height=680,
         min_size=(960, 640),
         resizable=True,
-        frameless=create_frameless,
+        frameless=not launch_fullscreen,
         easy_drag=False,
         js_api=shell_api,
     )
@@ -1992,11 +2468,18 @@ def _run_direct_ui() -> None:
             window.menu = menu
         except Exception:
             pass
+        # Earliest hook with a live WKWebView: disable HTML5 Element Fullscreen
+        # so WebKit never spawns a competing WKFullScreenWindowController.
+        try:
+            window.events.shown += lambda: shell_api._disable_webview_element_fullscreen(window)
+        except Exception:
+            pass
 
     def _on_loaded() -> None:
-        # Half-Screen Start Page: chromeless card (Titled mask + FullSizeContentView
-        # + transparent titlebar + hidden traffic lights — never borderless).
+        # Half-Screen Start Page: true borderless 1040×680 card (no titlebar
+        # strip, no rounded corners, WKWebView edge-to-edge from y=0).
         # Full-Screen Start Page: real native titlebar (see enter_launcher_window).
+        shell_api._disable_webview_element_fullscreen(window)
         shell_api._configure_native_window(window)
         if shell_api._window_mode == "launcher":
             shell_api.enter_launcher_window()
@@ -2070,8 +2553,15 @@ def _run_direct_ui() -> None:
     window.events.loaded += _on_loaded
     window.events.closing += _on_closing
     window.events.closed += _on_closed
-    window.events.maximized += lambda: shell_api.on_window_entered_fullscreen()
-    window.events.restored += lambda: shell_api.on_window_restored()
+    if sys.platform != "darwin":
+        # On macOS the NSNotificationCenter DidEnter/DidExitFullScreen
+        # observers registered in _on_loaded drive these handlers exactly
+        # once.  window.events.maximized/.restored are ALSO fired by
+        # pywebview's WindowDelegate (and .restored on deminiaturize), which
+        # double-fired every callback — and a plain zoom/deminiaturize must
+        # not be mistaken for a fullscreen transition.
+        window.events.maximized += lambda: shell_api.on_window_entered_fullscreen()
+        window.events.restored += lambda: shell_api.on_window_restored()
     try:
         webview.start(menu=menu)
     finally:
