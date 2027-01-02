@@ -12,4 +12,3 @@ model.cpp
 g_model.tflite
 /.venv
 /docs
-/tests
