@@ -710,11 +710,27 @@ def ocr_fit(model: tf.keras.Model, bundle: DatasetBundle, cfg: TrainConfig, ctx:
 
     head_epochs = max(1, int(cfg.ocr_head_epochs))
     ft_epochs = max(0, int(cfg.ocr_finetune_epochs))
+    single_phase = (
+        str(getattr(cfg, "transfer_phases", "2phase") or "2phase").strip().lower() == "1phase"
+    )
     if backbone is None:
         # No pretrained features to protect: a single pass is both correct
         # and faster than warming up a head over a random backbone.
         model.fit(bundle.train_ds, epochs=head_epochs + ft_epochs,
                   callbacks=ctx.make_callbacks(head_epochs + ft_epochs, tag="(from scratch)", lo=0.05, hi=0.80),
+                  **fit_common)
+        return
+
+    if single_phase:
+        # "Fine-Tuning Strategy: One phase" — no frozen head warm-up: the
+        # whole backbone trains together with the head in ONE pass (faster on
+        # tiny sets, but it can overfit; that is the user's explicit choice).
+        set_trainable(backbone, True)
+        model.compile(optimizer=make_optimizer(cfg, float(cfg.ocr_head_lr)),
+                      loss=tf.keras.losses.SparseCategoricalCrossentropy(),
+                      metrics=["accuracy"])
+        model.fit(bundle.train_ds, epochs=head_epochs + ft_epochs,
+                  callbacks=ctx.make_callbacks(head_epochs + ft_epochs, tag="(single phase)", lo=0.05, hi=0.80),
                   **fit_common)
         return
 

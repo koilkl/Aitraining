@@ -131,6 +131,24 @@ class TrainConfig:
     ocr_finetune_lr: float = 0.0002
     ocr_unfreeze_blocks: int = 1
 
+    # ── 03 TRAIN "Advanced Parameters" (honoured by the trainers) ───────
+    # Model Size: "compact" = 1x1 Conv2D(16) bottleneck head (~306 KiB INT8
+    # at 160x160); "standard" = wider 1x1 Conv2D(32) bottleneck + Dense(192)
+    # (~650 KiB, still far under the 7 MB MCU Flash budget and the same TFLM
+    # op set: Conv2D / MaxPool2D / Reshape / FullyConnected / Softmax).
+    conv_profile: str = "compact"
+    # Data Augmentation (image projects): "flip_illum" = random horizontal
+    # flip + brightness/contrast jitter + the geometric augmenter;
+    # "off" = train on the plain preprocessed tensors.
+    augment_mode: str = "flip_illum"
+    # Fine-Tuning Strategy (OCR/sign): "2phase" = frozen-backbone head
+    # warm-up then fine-tune the last conv block(s); "1phase" = train every
+    # layer together in a single phase.
+    transfer_phases: str = "2phase"
+    # Background Rejection Weight (OCR/sign): class-weight multiplier on the
+    # `_background` rejector class (clamped 0.1..5.0; 1.0 = no change).
+    background_weight: float = 1.0
+
 
 class TrainingCancelled(RuntimeError):
     """Raised when the controller asks a run to stop.
@@ -279,6 +297,17 @@ def load_datasets(
         name="train_augmenter",
     )
 
+    # 03 TRAIN "Data Augmentation" selector — honoured by IMAGE projects
+    # only: "flip_illum" = random horizontal flip + brightness/contrast
+    # jitter + the geometric augmenter; "off" = plain preprocessed tensors.
+    # Glyph (OCR/sign) projects keep their established EMNIST-mix
+    # augmentation untouched.
+    project_type = str(getattr(cfg, "project_type", PROJECT_TYPE_IMAGE) or PROJECT_TYPE_IMAGE).strip().lower()
+    is_image_project = project_type == PROJECT_TYPE_IMAGE
+    augment_mode = str(getattr(cfg, "augment_mode", "flip_illum") or "flip_illum").strip().lower()
+    augment_on = (augment_mode != "off") if is_image_project else True
+    flip_illum = is_image_project and augment_on
+
     def focus_tensor_batch(x, y):
         def _focus_one(img: np.ndarray, label: Any):
             label_idx = int(label)
@@ -303,6 +332,8 @@ def load_datasets(
 
     def augment(x, y):
         x, y = focus_tensor_batch(x, y)
+        if flip_illum:
+            x = tf.image.random_flip_left_right(x)
         x = tf.image.resize_with_crop_or_pad(x, padded_size, padded_size)
         x = tf.image.random_crop(x, size=[tf.shape(x)[0], int(cfg.img_size), int(cfg.img_size), channels])
         x = augmenter(x, training=True)
@@ -318,6 +349,8 @@ def load_datasets(
 
     def augment_preprocessed(x, y):
         x, y = normalize_only(x, y)
+        if flip_illum:
+            x = tf.image.random_flip_left_right(x)
         x = augmenter(x, training=True)
         x = tf.image.random_brightness(x, max_delta=0.08)
         x = tf.image.random_contrast(x, lower=0.85, upper=1.15)
@@ -327,19 +360,31 @@ def load_datasets(
 
     total_files_f = float(total_files)
     num_classes_f = float(max(1, len(class_names)))
+    # Background Rejection Weight: class-weight multiplier on the
+    # `_background` rejector class (clamped 0.1..5.0; 1.0 = no change).
+    try:
+        bg_weight = float(getattr(cfg, "background_weight", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        bg_weight = 1.0
+    if math.isnan(bg_weight) or math.isinf(bg_weight):
+        bg_weight = 1.0
+    bg_weight = max(0.1, min(5.0, bg_weight))
     class_weights: Dict[int, float] = {}
     for idx, name in enumerate(class_names):
         count = max(1, len(image_map.get(name, [])))
-        class_weights[int(idx)] = total_files_f / (num_classes_f * float(count))
+        weight = total_files_f / (num_classes_f * float(count))
+        if str(name).strip().lower() == "_background":
+            weight *= bg_weight
+        class_weights[int(idx)] = weight
 
     if use_preprocessed_dataset:
         calibration_ds = train_ds.map(normalize_only, num_parallel_calls=tf.data.AUTOTUNE).cache().prefetch(tf.data.AUTOTUNE)
-        train_ds = train_ds.map(augment_preprocessed, num_parallel_calls=tf.data.AUTOTUNE).prefetch(tf.data.AUTOTUNE)
+        train_ds = train_ds.map(augment_preprocessed if augment_on else normalize_only, num_parallel_calls=tf.data.AUTOTUNE).prefetch(tf.data.AUTOTUNE)
         if val_ds is not None:
             val_ds = val_ds.map(normalize_only, num_parallel_calls=tf.data.AUTOTUNE).cache().prefetch(tf.data.AUTOTUNE)
     else:
         calibration_ds = train_ds.map(focus_tensor_batch, num_parallel_calls=tf.data.AUTOTUNE).cache().prefetch(tf.data.AUTOTUNE)
-        train_ds = train_ds.map(augment, num_parallel_calls=tf.data.AUTOTUNE).prefetch(tf.data.AUTOTUNE)
+        train_ds = train_ds.map(augment if augment_on else focus_tensor_batch, num_parallel_calls=tf.data.AUTOTUNE).prefetch(tf.data.AUTOTUNE)
         if val_ds is not None:
             val_ds = val_ds.map(focus_tensor_batch, num_parallel_calls=tf.data.AUTOTUNE).cache().prefetch(tf.data.AUTOTUNE)
     return train_ds, val_ds, calibration_ds, class_names, input_shape, class_weights
@@ -392,16 +437,47 @@ def conv_backbone_layers(cfg: TrainConfig) -> List[Any]:
 
 
 def classifier_head_layers(num_classes: int, cfg: TrainConfig) -> List[Any]:
-    """Flatten + Dense + Dropout + softmax, as fresh layer instances.
+    """MaxPool + 1x1 bottleneck + Flatten + Dense + Dropout + softmax.
 
-    Shared by the image project's model and — after surgery replaces the
-    pretrained EMNIST head — by the OCR model.  The OCR head has
-    `num_classes = N + 1`: the user's characters plus the reserved
-    background/_background reject class, which is why its index is exactly N.
+    The head used to Flatten the last conv map straight into Dense(128).
+    At 160x160 the shared conv stack ends in a 20x20x128 map (51,200
+    floats), so that single Dense owned 6.55M weights and the INT8 model
+    exported at ~6.6 MB (2.4 MB at 96x96) — several megabytes for a model
+    that should be a few hundred KB.  One more MaxPool2D halves the map
+    (160 -> 10x10, 96 -> 6x6) and a 1x1 Conv2D(16) bottleneck shrinks the
+    channel axis before Flatten: 10x10x16 = 1,600 inputs, Dense(128) is
+    205k weights, and the 160x160 INT8 model exports at ~306 KiB (~178 KiB
+    at 96x96).  Unlike GlobalAveragePooling2D — which would drop the coarse
+    spatial layout AND add a MEAN op the glyph resolver does not register —
+    this keeps the 10x10 grid and stays within the op set already in
+    model_resolver.h: Conv2D, MaxPool2D, Reshape, FullyConnected, Softmax.
+    The glyph head applies the same idea one resolution down (3x3x16); see
+    glyph_head_layers.
+
+    The OCR/sign projects build their head with glyph_head_layers (EMNIST
+    backbone + glyph head); this one is the image project's from-scratch
+    classifier.
+
+    `cfg.conv_profile` ("Model Size" selector) picks the head width:
+      compact  → 1x1 Conv2D(16) bottleneck, Dense(128) (~306 KiB INT8@160)
+      standard → 1x1 Conv2D(32) bottleneck, Dense(192) (~650 KiB INT8@160,
+                 still far under the 7 MB MCU budget; same TFLM op set)
     """
+    profile = str(getattr(cfg, "conv_profile", "compact") or "compact").strip().lower()
+    if profile == "standard":
+        bottleneck_filters, min_dense = 32, 192
+    else:
+        bottleneck_filters, min_dense = 16, 64
     reg = tf.keras.regularizers.l2(1e-4)
-    dense_units = max(int(cfg.dense_units), 64)
+    dense_units = max(int(cfg.dense_units), min_dense)
     return [
+        # padding="same" so odd feature maps round up instead of erroring /
+        # dropping the last row+column; on the even maps image projects use
+        # (160/96/192/48 after three 2x pools) it is identical to valid
+        # pooling.
+        tf.keras.layers.MaxPooling2D((2, 2), padding="same"),
+        tf.keras.layers.Conv2D(bottleneck_filters, (1, 1), activation="relu", padding="same",
+                               kernel_regularizer=reg, name="bottleneck"),
         tf.keras.layers.Flatten(),
         tf.keras.layers.Dense(dense_units, activation="relu", kernel_regularizer=reg),
         tf.keras.layers.Dropout(0.35),
@@ -410,7 +486,7 @@ def classifier_head_layers(num_classes: int, cfg: TrainConfig) -> List[Any]:
 
 
 def glyph_head_layers(num_classes: int, cfg: TrainConfig) -> List[Any]:
-    """Compact head for OCR/sign glyph models: GAP -> Dense -> softmax.
+    """Compact head for OCR/sign glyph models: 1x1 bottleneck -> Flatten -> Dense.
 
     The legacy Flatten() head turns the 3x3x128 feature map into 1,152
     inputs, so Dense(128) alone owns 147k weights (~147 KB INT8) and the
@@ -421,9 +497,8 @@ def glyph_head_layers(num_classes: int, cfg: TrainConfig) -> List[Any]:
     fits on the ESP32-P4.  (A global pool was tried first; it lost enough
     per-position detail that occasional template glyphs collapsed.)
 
-    Image projects keep the Flatten head: their 96x96 scenes carry spatial
-    structure a global average would throw away, and they are not constrained
-    by the P4 sign sketch's SRAM budget.
+    The image project's head (classifier_head_layers) uses the same 1x1
+    bottleneck idea one resolution up, with an extra MaxPool2D first.
     """
     reg = tf.keras.regularizers.l2(1e-4)
     dense_units = max(int(cfg.dense_units), 64)

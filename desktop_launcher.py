@@ -312,7 +312,44 @@ def _dispatch_ui(callback) -> bool:
         return False
 
 
+def _dispatch_ui_after(delay_s: float, callback) -> bool:
+    """Run ``callback`` on the Cocoa main thread after ``delay_s`` seconds.
+
+    ``AppHelper.callLater`` posts a delayed selector onto the main run loop
+    (thread-safe), so a style-mask commit made in one main-thread callback is
+    processed by AppKit before the follow-up callback runs.  Used for the
+    Step-B ``toggleFullScreen:`` hand-off: macOS snapshots the window's
+    titlebar chrome at the exact moment ``toggleFullScreen:`` is invoked.
+    """
+    delay_s = max(0.0, float(delay_s))
+    if sys.platform == "darwin":
+        try:
+            from PyObjCTools import AppHelper
+
+            AppHelper.callLater(delay_s, callback)
+            return True
+        except Exception:
+            pass
+    timer = threading.Timer(delay_s, lambda: _dispatch_ui(callback))
+    timer.daemon = True
+    timer.start()
+    return True
+
+
 class _ShellApi:
+    # Step A (restore the visible native titled chrome synchronously on the
+    # main thread) must commit before Step B invokes toggleFullScreen_: macOS
+    # snaps the window's titlebar/traffic-light state at that instant, and a
+    # window still wearing the chromeless launcher chrome gets a Fullscreen
+    # Space with no top-hover 3-dot titlebar.  The window ALWAYS keeps
+    # NSWindowStyleMaskTitled (never Borderless) — the launcher only hides the
+    # titlebar behind FullSizeContentView + a transparent titlebar.
+    _FULLSCREEN_PREFLIGHT_DELAY_S = 0.05
+    # Poll interval while waiting for a native Fullscreen Space exit
+    # animation to finish before applying the chromeless launcher chrome.
+    _LAUNCHER_EXIT_POLL_INTERVAL_S = 0.05
+    _LAUNCHER_EXIT_POLL_MAX = 160  # ~8 s safety bound
+
     # NOTE: the window/controller references MUST stay private (leading
     # underscore).  pywebview's inject_pywebview() walks every public
     # attribute of the js_api object to expose nested methods; a public
@@ -328,6 +365,11 @@ class _ShellApi:
         self._window_mode = "launcher"
         self._drag_origin = None
         self._menu_target = None
+        # Native fullscreen transitions are async in AppKit: remember an
+        # in-flight enter (per window mode) / exit so a duplicate request
+        # cannot issue a second toggleFullScreen_ and cancel the first.
+        self._fullscreen_enter_mode = None
+        self._fullscreen_exit_mode = None
 
     def bind(self, window: "webview.Window") -> None:
         self._window = window
@@ -335,8 +377,8 @@ class _ShellApi:
     def quit_app(self) -> bool:
         """Expose `window.pywebview.api.quit_app()` to the custom × button.
 
-        Destroys the frameless window, releases camera/serial/server threads,
-        and hard-exits the process so no background controller survives.
+        Destroys the window, releases camera/serial/server threads, and
+        hard-exits the process so no background controller survives.
         """
         window = self._window
         if window is not None:
@@ -531,80 +573,511 @@ class _ShellApi:
             _direct_log(f"menu bar visible failed: {exc}")
 
     @staticmethod
+    def _apply_titlebar_appearance(native) -> None:
+        """Light (Aqua) native titlebar + white window background.
+
+        Matches the shell's light `--canvas` (#ffffff) so the real OS
+        titlebar strip blends with the page instead of showing a dark/transparent
+        overlay.
+        """
+        try:
+            from AppKit import NSAppearance, NSColor
+
+            try:
+                from AppKit import NSAppearanceNameAqua as _aqua
+            except Exception:
+                _aqua = "NSAppearanceNameAqua"
+            appearance = NSAppearance.appearanceNamed_(_aqua)
+            if appearance is not None:
+                native.setAppearance_(appearance)
+            native.setBackgroundColor_(NSColor.whiteColor())
+        except Exception:
+            pass
+
+    @staticmethod
     def _apply_launcher_style(native) -> None:
-        """Pure Borderless (mask 0) + opaque square content for Launcher."""
+        """Chromeless Half-Screen Start Page card — Titled mask KEPT ON.
+
+        NEVER switch the macOS NSWindow to ``NSWindowStyleMaskBorderless``.
+        macOS WindowServer only initializes its fullscreen titlebar tracking
+        (``NSToolbarFullScreenWindow``) for windows that are born ``Titled``
+        and never flip in and out of Borderless; toggling Borderless <->
+        Titled broke the registration on the FIRST fullscreen jump, so the
+        3-dot slide-down titlebar only appeared after Esc + re-entering
+        fullscreen.
+
+        The card therefore LOOKS chromeless while the native frame stays
+        intact:
+          * mask = ``Titled | Closable | Miniaturizable | FullSizeContentView``
+            (the card is fixed-size, so ``Resizable`` is cleared; the
+            full-size content-view bit lets the webview fill the whole
+            1040×680 frame, exactly like the old borderless card),
+          * transparent titlebar + hidden title text,
+          * all three traffic lights hidden,
+          * not movable by window background (the HTML drag strip owns drag).
+
+        Keyboard input stays intact: the window remains a real Titled NSWindow
+        (pywebview's ``BrowserView.WindowHost`` overrides
+        ``canBecomeKeyWindow``), so ``<input>`` fields stay typable.
+
+        The Full-Screen Start Page takes the workspace style instead (see
+        ``enter_launcher_window``) so its real native titlebar is present.
+        """
         if native is None:
             return
         try:
-            from AppKit import NSWindowStyleMaskBorderless
+            # Never apply the launcher chrome inside a Fullscreen Space — the
+            # mask must only change once the exit animation has completed
+            # (see _finish_launcher_restore).
+            try:
+                from AppKit import NSWindowStyleMaskFullScreen as _fullscreen
 
-            native.setStyleMask_(NSWindowStyleMaskBorderless)
-        except Exception:
-            pass
-        try:
+                if int(native.styleMask()) & int(_fullscreen):
+                    _direct_log("launcher style deferred: still in native fullscreen")
+                    return
+            except Exception:
+                pass
+            try:
+                from AppKit import (
+                    NSWindowStyleMaskClosable,
+                    NSWindowStyleMaskFullSizeContentView,
+                    NSWindowStyleMaskMiniaturizable,
+                    NSWindowStyleMaskTitled,
+                    NSWindowTitleHidden,
+                )
+            except Exception:
+                return
+
+            # Titled stays ON; FullSizeContentView lets the webview fill the
+            # whole 1040×680 frame behind the (invisible) titlebar strip.
+            mask = (
+                int(NSWindowStyleMaskTitled)
+                | int(NSWindowStyleMaskClosable)
+                | int(NSWindowStyleMaskMiniaturizable)
+                | int(NSWindowStyleMaskFullSizeContentView)
+            )
+            native.setStyleMask_(mask)
+            try:
+                native.setTitle_("AIoScout")
+                native.setTitlebarAppearsTransparent_(True)
+                native.setTitleVisibility_(int(NSWindowTitleHidden))
+                native.setMovableByWindowBackground_(False)
+            except Exception:
+                pass
             native.setOpaque_(True)
-        except Exception:
-            pass
-        try:
             native.setHasShadow_(True)
-        except Exception:
-            pass
-        try:
-            view = native.contentView()
-            if view is not None:
-                view.setWantsLayer_(True)
-                layer = view.layer()
-                if layer is not None:
-                    layer.setCornerRadius_(0.0)
-                    layer.setMasksToBounds_(True)
-        except Exception:
-            pass
-        try:
-            layer = native.layer()
-            if layer is not None:
-                layer.setCornerRadius_(0.0)
+            _ShellApi._apply_titlebar_appearance(native)
+            _ShellApi._set_standard_window_buttons(native, False)
+            try:
+                native.displayIfNeeded()
+            except Exception:
+                pass
+            _ShellApi._refresh_content_layout(native)
         except Exception:
             pass
 
     @staticmethod
     def _apply_workspace_style(native) -> None:
-        """Titled resizable full-size window; traffic lights visible/enabled."""
+        """Real native titled, resizable window — content BELOW the titlebar.
+
+        Workspace mode (and the Full-Screen Start Page) shows the REAL native
+        white titlebar that houses the red / yellow / green traffic lights.
+        The old mask added the full-size content-view style bit (1 << 15) with
+        a transparent titlebar: the webview then filled the whole window and
+        the traffic lights floated directly over the HTML's top-left
+        #btnReturnHome / #btnSystemMenu buttons whenever the window was
+        un-maximized.  Here that bit is explicitly CLEARED (the bitwise ~) and
+        the titlebar is opaque, so it reserves its own strip — the content view
+        starts cleanly below the traffic lights, never overlapping (0, 0) of
+        the webview HTML.
+        """
         if native is None:
             return
         try:
             from AppKit import (
-                NSWindowCollectionBehaviorFullScreenPrimary,
                 NSWindowStyleMaskClosable,
-                NSWindowStyleMaskFullSizeContentView,
+                NSWindowStyleMaskFullScreen,
                 NSWindowStyleMaskMiniaturizable,
                 NSWindowStyleMaskResizable,
                 NSWindowStyleMaskTitled,
-                NSWindowTitleHidden,
+                NSWindowTitleVisible,
             )
 
+            try:
+                from AppKit import (
+                    NSWindowStyleMaskFullSizeContentView as _full_size_content_view,
+                )
+
+                _full_size_bit = int(_full_size_content_view)
+            except Exception:
+                _full_size_bit = 1 << 15
+
+            # Standard titled mask for the Workspace / Full-Screen Start Page,
+            # with NSWindowStyleMaskFullSizeContentView explicitly cleared so
+            # the native titlebar keeps its own non-overlapping height.
             mask = (
                 NSWindowStyleMaskTitled
                 | NSWindowStyleMaskClosable
                 | NSWindowStyleMaskMiniaturizable
                 | NSWindowStyleMaskResizable
-                | NSWindowStyleMaskFullSizeContentView
-            )
-            native.setStyleMask_(mask)
+            ) & ~_full_size_bit
             try:
-                native.setTitleVisibility_(NSWindowTitleHidden)
-                native.setTitlebarAppearsTransparent_(True)
+                if int(native.styleMask()) & int(NSWindowStyleMaskFullScreen):
+                    # Never clear the FullScreen bit here — that breaks the
+                    # Fullscreen Space; exit via toggleFullScreen_ instead.
+                    mask |= int(NSWindowStyleMaskFullScreen)
             except Exception:
                 pass
-            native.setCollectionBehavior_(NSWindowCollectionBehaviorFullScreenPrimary)
+            native.setStyleMask_(mask)
+            try:
+                native.setTitle_("AIoScout")
+                # Visible title text in the opaque workspace titlebar strip.
+                native.setTitleVisibility_(int(NSWindowTitleVisible))
+                # Clean, opaque (non-transparent) white/theme titlebar.
+                native.setTitlebarAppearsTransparent_(False)
+                native.setMovableByWindowBackground_(False)
+            except Exception:
+                pass
+            _ShellApi._ensure_fullscreen_primary_behavior(native)
             native.setOpaque_(True)
-            for button_index in (0, 1, 2):  # close, miniaturize, zoom
+            _ShellApi._apply_titlebar_appearance(native)
+            _ShellApi._set_standard_window_buttons(native, True)
+            try:
+                native.displayIfNeeded()
+            except Exception:
+                pass
+            # Re-layout so the webview sits cleanly BELOW the restored titlebar.
+            _ShellApi._refresh_content_layout(native)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _set_standard_window_buttons(native, visible: bool) -> None:
+        """Show/hide the macOS traffic lights (close / miniaturize / zoom)."""
+        if native is None:
+            return
+        for button_index in (0, 1, 2):
+            try:
+                button = native.standardWindowButton_(button_index)
+            except Exception:
+                continue
+            if button is None:
+                continue
+            try:
+                button.setHidden_(not visible)
+            except Exception:
+                pass
+            try:
+                button.setEnabled_(bool(visible))
+            except Exception:
+                pass
+
+    @staticmethod
+    def _refresh_content_layout(native) -> None:
+        """Force AppKit to re-layout after a style-mask change so the webview
+        sits cleanly \u2014 never overlapping #btnReturnHome \u2014 under the
+        restored native titlebar."""
+        if native is None:
+            return
+        try:
+            view = native.contentView()
+            if view is not None:
+                view.setNeedsLayout_(True)
+                view.layoutSubtreeIfNeeded()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _ensure_fullscreen_primary_behavior(native) -> None:
+        """Make sure ``collectionBehavior`` includes FullScreenPrimary."""
+        if native is None:
+            return
+        try:
+            from AppKit import NSWindowCollectionBehaviorFullScreenPrimary as _primary
+        except Exception:
+            _primary = 1 << 7
+        try:
+            behavior = int(native.collectionBehavior())
+        except Exception:
+            behavior = 0
+        try:
+            native.setCollectionBehavior_(behavior | int(_primary))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _prepare_fullscreen_chrome(native) -> bool:
+        """Step A — synchronously restore the visible native titled chrome.
+
+        The window is NEVER borderless on macOS: it is born ``Titled`` and the
+        Half-Screen Launcher only hides the titlebar behind
+        ``FullSizeContentView`` + a transparent titlebar (see
+        ``_apply_launcher_style``).  Before the FIRST native fullscreen jump,
+        this pre-flight puts the window back into the real titled chrome while
+        it is still windowed:
+
+          * ``setPresentationOptions_(NSApplicationPresentationDefault)``
+            (0 — no stuck AutoHideMenuBar/HideMenuBar flags),
+          * styleMask = ``Titled | Closable | Miniaturizable | Resizable``
+            (``FullSizeContentView`` CLEARED, ``FullScreen`` preserved if the
+            window is somehow already in a Fullscreen Space — e.g. an
+            unmasked/borderless mask is repaired IN PLACE),
+          * opaque titlebar + ``NSWindowTitleVisible``,
+          * ``collectionBehavior`` includes ``FullScreenPrimary``,
+          * re-query the three standard window buttons AFTER ``setStyleMask_``
+            and unhide + enable each traffic light,
+          * ``displayIfNeeded()``.
+
+        Runs on the Cocoa main thread BEFORE the caller schedules
+        ``toggleFullScreen:`` (Step B, via ``_enter_native_fullscreen``).
+
+        Returns True when the window was already in native FullScreen.
+        """
+        if native is None:
+            return False
+        try:
+            from AppKit import (
+                NSWindowStyleMaskClosable,
+                NSWindowStyleMaskFullScreen,
+                NSWindowStyleMaskMiniaturizable,
+                NSWindowStyleMaskResizable,
+                NSWindowStyleMaskTitled,
+                NSWindowTitleVisible,
+            )
+        except Exception:
+            return False
+        try:
+            from AppKit import (
+                NSWindowStyleMaskFullSizeContentView as _full_size_content_view,
+            )
+
+            _full_size_bit = int(_full_size_content_view)
+        except Exception:
+            _full_size_bit = 1 << 15
+        # Make sure no stale menu-bar presentation flag is stuck before the
+        # native fullscreen transition (the auto-showing menu bar depends on
+        # NSApplicationPresentationDefault == 0).
+        _ShellApi._set_presentation(False)
+        try:
+            current = int(native.styleMask())
+        except Exception:
+            current = 0
+        fullscreen_bit = int(NSWindowStyleMaskFullScreen)
+        in_fullscreen = bool(current & fullscreen_bit)
+        titled = (
+            int(NSWindowStyleMaskTitled)
+            | int(NSWindowStyleMaskClosable)
+            | int(NSWindowStyleMaskMiniaturizable)
+            | int(NSWindowStyleMaskResizable)
+        ) & ~_full_size_bit
+        if in_fullscreen:
+            # Edge case: the window somehow enters a Fullscreen Space with a
+            # chrome-less / borderless mask.  Repair the mask IN PLACE, keeping
+            # FullScreen set (clearing it here would break the macOS Space).
+            repaired = (current | titled | fullscreen_bit) & ~_full_size_bit
+            if repaired != current:
                 try:
-                    button = native.standardWindowButton_(button_index)
-                    if button is not None:
-                        button.setHidden_(False)
-                        button.setEnabled_(True)
+                    native.setStyleMask_(repaired)
                 except Exception:
                     pass
+        else:
+            try:
+                native.setStyleMask_(titled)
+            except Exception:
+                pass
+        try:
+            native.setTitlebarAppearsTransparent_(False)
+            native.setTitleVisibility_(int(NSWindowTitleVisible))
+            native.setMovableByWindowBackground_(False)
+        except Exception:
+            pass
+        _ShellApi._ensure_fullscreen_primary_behavior(native)
+        # Re-query AFTER setStyleMask_ — AppKit may replace the button views
+        # when the style mask changes — and show + enable each traffic light.
+        _ShellApi._set_standard_window_buttons(native, True)
+        try:
+            native.displayIfNeeded()
+        except Exception:
+            pass
+        _ShellApi._refresh_content_layout(native)
+        return in_fullscreen
+
+    def _enter_native_fullscreen(self, native) -> None:
+        """Step A + Step B: titled chrome NOW, ``toggleFullScreen:`` next tick.
+
+        Step A (``_prepare_fullscreen_chrome``) commits synchronously on the
+        Cocoa main thread.  Step B is deferred one main-runloop beat
+        (``_FULLSCREEN_PREFLIGHT_DELAY_S``) so AppKit has processed the
+        style-mask change before it snapshots the window for the new
+        Fullscreen Space.
+        """
+        mode = self._window_mode
+        if self._fullscreen_enter_mode == mode:
+            # An enter for this transition is already queued / animating: do
+            # NOT touch the style mask or toggle again (that would cancel it).
+            try:
+                from AppKit import NSWindowStyleMaskFullScreen
+
+                if int(native.styleMask()) & int(NSWindowStyleMaskFullScreen):
+                    # The transition settled (notification may still arrive).
+                    self._fullscreen_enter_mode = None
+                    self._fullscreen_exit_mode = None
+            except Exception:
+                pass
+            return
+        already_fullscreen = self._prepare_fullscreen_chrome(native)
+        if already_fullscreen:
+            self._fullscreen_enter_mode = None
+            self._fullscreen_exit_mode = None
+            try:
+                native.makeKeyAndOrderFront_(None)
+            except Exception:
+                pass
+            return
+        self._fullscreen_enter_mode = mode
+        _dispatch_ui_after(
+            self._FULLSCREEN_PREFLIGHT_DELAY_S,
+            lambda: self._commit_fullscreen_toggle(native, mode),
+        )
+
+    def _commit_fullscreen_toggle(self, native, expected_mode: str) -> None:
+        """Step B — invoke ``toggleFullScreen:`` after the Step-A commit.
+
+        Runs on the Cocoa main thread one main-runloop beat later.  Skips the
+        toggle if a newer window transition superseded/invalidated this
+        request or if the window is already in native FullScreen.  Never
+        toggles while the chromeless launcher chrome (FullSizeContentView) is
+        still active: that would snapshot a titlebar-less window for the
+        Fullscreen Space.
+        """
+        if native is None or self._fullscreen_enter_mode != expected_mode:
+            return
+        if self._window_mode != expected_mode:
+            self._fullscreen_enter_mode = None
+            return
+        try:
+            from AppKit import (
+                NSWindowStyleMaskFullScreen,
+                NSWindowStyleMaskFullSizeContentView,
+            )
+
+            mask = int(native.styleMask())
+            if mask & int(NSWindowStyleMaskFullSizeContentView):
+                # The chromeless launcher chrome was re-applied after Step A
+                # (e.g. Home clicked during the pre-flight beat).  Re-run
+                # Step A synchronously and re-defer Step B instead of toggling.
+                self._fullscreen_enter_mode = None
+                self._enter_native_fullscreen(native)
+                return
+            if not (mask & int(NSWindowStyleMaskFullScreen)):
+                self._fullscreen_exit_mode = None
+                # _fullscreen_enter_mode stays set until the enter notification
+                # (on_window_entered_fullscreen) so a duplicate request during
+                # the animation cannot re-mask or re-toggle.
+                native.toggleFullScreen_(None)
+            else:
+                self._fullscreen_enter_mode = None
+                self._fullscreen_exit_mode = None
+                native.makeKeyAndOrderFront_(None)
+        except Exception:
+            if self._fullscreen_enter_mode == expected_mode:
+                self._fullscreen_enter_mode = None
+
+    @staticmethod
+    def _winforms_apply_mode(window, mode: str) -> None:
+        """WinForms/Win32 (Windows): frameless Launcher card vs. real native
+        titlebar in the workspace.
+
+        Half-Screen Launcher: the native Windows titlebar (caption + min /
+        maximize / close) is STRIPPED so the card renders as a crisp frameless
+        1040x680 panel — the HTML owns its own [x] / [fullscreen] controls.
+        Workspace / Full-Screen Start Page: the full ``WS_OVERLAPPEDWINDOW``
+        chrome (caption + sys-menu + min/max + resizable frame) is restored.
+
+        Both go through WinForms' FormBorderStyle plus a Win32 ``GWL_STYLE`` +
+        ``SetWindowPos(..., SWP_FRAMECHANGED)`` pass so the change lands without
+        recreating the window.  Runs on the WinForms UI thread; any failure is
+        a silent no-op (older pythonnet / non-WinForms host).
+        """
+        if os.name != "nt" or window is None:
+            return
+        try:
+            native = getattr(window, "native", None)
+            if native is None:
+                return
+            import clr
+
+            clr.AddReference("System.Windows.Forms")
+            from System import Action
+            from System.Windows.Forms import FormBorderStyle
+
+            workspace = str(mode) == "workspace"
+            frameless = not workspace
+            # FormBorderStyle.None is a Python keyword, so reach it reflectively.
+            border = FormBorderStyle.Sizable if workspace else getattr(FormBorderStyle, "None")
+
+            def _apply() -> None:
+                try:
+                    native.FormBorderStyle = border
+                    native.MaximizeBox = bool(workspace)
+                except Exception:
+                    pass
+                _ShellApi._win32_apply_titlebar(native, frameless)
+
+            try:
+                if bool(getattr(native, "InvokeRequired", False)):
+                    native.Invoke(Action(_apply))
+                else:
+                    _apply()
+            except Exception:
+                _apply()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _win32_apply_titlebar(native, frameless: bool) -> None:
+        """Strip (frameless) or restore the native Windows titlebar chrome via
+        ``GWL_STYLE`` + ``SetWindowPos(SWP_FRAMECHANGED)``.
+
+        A silent no-op off Windows (``ctypes.windll`` is Windows-only).
+        """
+        if os.name != "nt" or native is None:
+            return
+        try:
+            hwnd = getattr(native, "Handle", None)
+            if hwnd is None:
+                return
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            GWL_STYLE = -16
+            WS_CAPTION = 0x00C00000
+            WS_THICKFRAME = 0x00040000
+            WS_SYSMENU = 0x00080000
+            WS_MINIMIZEBOX = 0x00020000
+            WS_MAXIMIZEBOX = 0x00010000
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            SWP_FRAMECHANGED = 0x0020
+
+            handle = ctypes.c_void_p(int(hwnd))
+            chrome = (
+                WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+            )
+            style = int(user32.GetWindowLongW(handle, GWL_STYLE))
+            style = (style & ~chrome) if frameless else (style | chrome)
+            user32.SetWindowLongW(handle, GWL_STYLE, style)
+            user32.SetWindowPos(
+                handle,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
         except Exception:
             pass
 
@@ -658,7 +1131,7 @@ class _ShellApi:
                 if label == "Launcher":
                     _direct_log(
                         f"Launcher: styleMask={mask}, fullscreen={fullscreen} "
-                        f"(Borderless), presentationOptions={presentation}"
+                        f"(launcher card), presentationOptions={presentation}"
                     )
                 else:
                     _direct_log(
@@ -673,15 +1146,24 @@ class _ShellApi:
         _dispatch_ui(_log)
 
     def _configure_native_window(self, window: "webview.Window") -> bool:
-        """Force the Launcher's non-fullscreen window to pure Borderless."""
+        """Apply the Launcher's native window style.
+
+        Half-Screen Start Page -> chromeless card (Titled + FullSizeContentView,
+        transparent titlebar, hidden traffic lights); Full-Screen Start Page ->
+        the real native titled window (same as the workspace).
+        """
         if sys.platform != "darwin":
             return False
         native = getattr(window, "native", None) or getattr(window, "_window", None)
         if native is None:
             return False
+        full_page = self._start_page_fullscreen()
 
         def _apply() -> None:
-            self._apply_launcher_style(native)
+            if full_page:
+                self._apply_workspace_style(native)
+            else:
+                self._apply_launcher_style(native)
             self._log_window_state("Launcher")
 
         _dispatch_ui(_apply)
@@ -772,30 +1254,50 @@ class _ShellApi:
             pass
         return False
 
-    def _finish_launcher_restore(self) -> None:
-        """Strip to Borderless and restore the centered Launcher frame."""
+    def _finish_launcher_restore(self, _attempt: int = 0) -> None:
+        """Apply the chromeless Launcher card once any Fullscreen Space exit
+        has finished.
+
+        The style mask must not change while ``NSWindowStyleMaskFullScreen``
+        is still set (it breaks macOS Spaces), so if the exit animation is
+        still running (the FullScreen bit is still set) wait for it — the
+        native NSWindowDidExitFullScreen notification and this bounded poll
+        both converge here — and only then apply the launcher chrome
+        (FullSizeContentView + transparent titlebar + hidden traffic lights,
+        ``Titled`` stays ON) and recenter the 1040×680 card.
+        """
         window = self._window
         if window is None:
             return
         native = getattr(window, "native", None) or getattr(window, "_window", None)
-        self._window_mode = "launcher"
 
         def _apply() -> None:
-            try:
-                from AppKit import NSWindowStyleMaskFullScreen
+            if self._window_mode != "launcher":
+                # Superseded by a workspace transition while waiting.
+                return
+            if sys.platform == "darwin" and native is not None:
+                try:
+                    from AppKit import NSWindowStyleMaskFullScreen
 
-                if native is not None and (
-                    int(native.styleMask()) & NSWindowStyleMaskFullScreen
-                ):
-                    # The exit animation has not finished yet; wait for the
-                    # notification, with a bounded retry as a safety net.
-                    native.toggleFullScreen_(None)
-                    timer = threading.Timer(0.8, self._finish_launcher_restore)
-                    timer.daemon = True
-                    timer.start()
+                    in_fullscreen = bool(
+                        int(native.styleMask()) & int(NSWindowStyleMaskFullScreen)
+                    )
+                except Exception:
+                    in_fullscreen = False
+                if in_fullscreen:
+                    # Still inside the Fullscreen Space (exit animation
+                    # running): never strip Titled here.  Poll until the bit
+                    # clears; the exit notification also re-enters.
+                    if _attempt < self._LAUNCHER_EXIT_POLL_MAX:
+                        _dispatch_ui_after(
+                            self._LAUNCHER_EXIT_POLL_INTERVAL_S,
+                            lambda: self._finish_launcher_restore(_attempt + 1),
+                        )
+                    else:
+                        _direct_log("Launcher restore: fullscreen exit timed out")
                     return
-            except Exception:
-                pass
+            self._fullscreen_exit_mode = None
+            self._fullscreen_enter_mode = None
             self._apply_launcher_style(native)
             self._center_launcher_frame(native, window, 1040, 680)
             self._log_window_state("Launcher")
@@ -803,7 +1305,10 @@ class _ShellApi:
         _dispatch_ui(_apply)
 
     def on_window_entered_fullscreen(self) -> None:
-        """windowDidEnterFullScreen_: ensure the native traffic lights remain."""
+        """windowDidEnterFullScreen_: transition settled — ensure the native
+        traffic lights remain."""
+        self._fullscreen_enter_mode = None
+        self._fullscreen_exit_mode = None
         if self._window_mode != "workspace" or self._window is None:
             return
         native = getattr(self._window, "native", None) or getattr(self._window, "_window", None)
@@ -828,9 +1333,11 @@ class _ShellApi:
         """windowDidExitFullScreen_.
 
         Inside a project the green button only leaves *native fullscreen*; it
-        must NOT strip the titlebar to Borderless (that removes the red /
-        yellow / green buttons and there is then no way back).  Only an
-        explicit enter_launcher_window() returns to the sharp Launcher frame.
+        must NOT drop to the fixed Launcher style (that removes the resizable
+        window and the green zoom button, so there is then no way back).  Only
+        an explicit enter_launcher_window() returns to the Launcher card.  On
+        this path the workspace re-applies its titled resizable style, whose
+        native titlebar keeps the traffic lights ABOVE the webview content.
         """
         window = self._window
         if window is None:
@@ -838,26 +1345,34 @@ class _ShellApi:
         native = getattr(window, "native", None) or getattr(window, "_window", None)
 
         def _apply() -> None:
-            try:
-                from AppKit import NSWindowStyleMaskFullScreen
+            if sys.platform == "darwin" and native is not None:
+                try:
+                    from AppKit import NSWindowStyleMaskFullScreen
 
-                if native is not None and (
-                    int(native.styleMask()) & NSWindowStyleMaskFullScreen
-                ):
+                    in_fullscreen = bool(
+                        int(native.styleMask()) & int(NSWindowStyleMaskFullScreen)
+                    )
+                except Exception:
+                    in_fullscreen = False
+                if in_fullscreen:
+                    if self._window_mode == "launcher":
+                        # Exit animation still running: wait for the FullScreen
+                        # bit to clear before stripping Titled (see
+                        # _finish_launcher_restore).
+                        self._finish_launcher_restore()
+                        return
                     # The notification can arrive while the exit animation
                     # still reports the FullScreen bit.  Re-check instead of
                     # bailing out — bailing left a workspace window with no
                     # traffic lights and no way back into fullscreen.
                     if _retry < 8:
-                        timer = threading.Timer(
+                        _dispatch_ui_after(
                             0.15, lambda: self.on_window_restored(_retry + 1)
                         )
-                        timer.daemon = True
-                        timer.start()
                     return
-            except Exception:
-                pass
             if self._window_mode == "workspace":
+                self._fullscreen_enter_mode = None
+                self._fullscreen_exit_mode = None
                 self._apply_workspace_style(native)
                 for button_index in (0, 1, 2):
                     try:
@@ -887,21 +1402,18 @@ class _ShellApi:
             self._set_presentation(False)
             native = getattr(window, "native", None) or getattr(window, "_window", None)
             if sys.platform == "darwin" and native is not None:
-                self._apply_workspace_style(native)
-                try:
-                    from AppKit import NSWindowStyleMaskFullScreen
-
-                    if not (int(native.styleMask()) & NSWindowStyleMaskFullScreen):
-                        native.toggleFullScreen_(None)
-                    else:
-                        native.makeKeyAndOrderFront_(None)
-                except Exception:
-                    pass
+                # Step A (synchronous titled chrome on the main thread) then
+                # Step B (deferred toggleFullScreen_) so macOS snapshots a
+                # real Titled frame with visible traffic lights when it
+                # creates the Fullscreen Space.
+                self._enter_native_fullscreen(native)
                 # windowDidEnterFullScreen_ fires events.maximized, which
                 # logs the settled FullScreen=True state (proof line).
                 self._log_window_state("Workspace")
                 return
-            # Non-Cocoa fallback (Windows): fill the screen frame.
+            # Non-Cocoa fallback (Windows): resizable native-titlebar window,
+            # filled to the screen frame.
+            self._winforms_apply_mode(window, "workspace")
             if self._fill_screen_frame(window):
                 return
             try:
@@ -947,25 +1459,40 @@ class _ShellApi:
                 if full_page:
                     # Full-screen Start Page: same presentation as the
                     # workspace (menu bar / Dock auto-hide, traffic lights).
-                    self._apply_workspace_style(native)
-                    try:
-                        if not in_fullscreen:
-                            native.toggleFullScreen_(None)
-                        else:
-                            native.makeKeyAndOrderFront_(None)
-                    except Exception:
-                        pass
+                    # Step A restores the Titled frame BEFORE the deferred
+                    # toggleFullScreen_ (Step B).
+                    self._enter_native_fullscreen(native)
                     self._log_window_state("Launcher")
                     return
                 if in_fullscreen:
-                    # Let windowDidExitFullScreen_ strip/recenter after
-                    # the native exit animation.
-                    native.toggleFullScreen_(None)
+                    # Exit fullscreen FIRST.  _finish_launcher_restore applies
+                    # the chromeless 1040×680 launcher chrome only once the
+                    # exit animation has finished and the FullScreen bit is
+                    # clear (changing the mask inside the Space breaks macOS
+                    # Spaces).  The native exit notification also calls
+                    # on_window_restored -> _finish_launcher_restore.
+                    self._fullscreen_enter_mode = None
+                    if self._fullscreen_exit_mode != "launcher":
+                        self._fullscreen_exit_mode = "launcher"
+                        try:
+                            native.toggleFullScreen_(None)
+                        except Exception:
+                            pass
+                    _dispatch_ui_after(
+                        self._LAUNCHER_EXIT_POLL_INTERVAL_S,
+                        lambda: self._finish_launcher_restore(0),
+                    )
                     return
+                # A queued Step-B enter toggle for this mode is now stale: the
+                # window goes back to the chromeless launcher card instead.
+                self._fullscreen_enter_mode = None
                 self._apply_launcher_style(native)
                 self._center_launcher_frame(native, window, width, height)
                 self._log_window_state("Launcher")
                 return
+            # Non-Cocoa (Windows): fixed-size native-titlebar card, centered
+            # (or the full screen frame for the full-screen Start Page).
+            self._winforms_apply_mode(window, "launcher")
             self._center_launcher_frame(None, window, width, height)
 
         _dispatch_ui(_apply)
@@ -984,8 +1511,29 @@ class _ShellApi:
             native = getattr(window, "native", None) or getattr(window, "_window", None)
             if sys.platform == "darwin" and native is not None:
                 try:
-                    self._apply_workspace_style(native)
-                    native.toggleFullScreen_(None)
+                    from AppKit import NSWindowStyleMaskFullScreen
+
+                    in_fullscreen = bool(
+                        int(native.styleMask()) & int(NSWindowStyleMaskFullScreen)
+                    )
+                except Exception:
+                    in_fullscreen = False
+                if in_fullscreen:
+                    # Toggling OFF: leave the native Fullscreen Space; the
+                    # exit notification re-applies the titled workspace style.
+                    self._fullscreen_enter_mode = None
+                    if self._fullscreen_exit_mode != "workspace":
+                        self._fullscreen_exit_mode = "workspace"
+                        try:
+                            native.toggleFullScreen_(None)
+                        except Exception:
+                            pass
+                    return
+                try:
+                    # Toggling ON: Step A (synchronous titled chrome) then
+                    # Step B (deferred toggleFullScreen_), exactly like the
+                    # Launcher -> Workspace transition.
+                    self._enter_native_fullscreen(native)
                     return
                 except Exception:
                     pass
@@ -1362,10 +1910,17 @@ def _build_macos_menu(window: "webview.Window") -> list:
 
 
 def _run_direct_ui() -> None:
-    """Serve the shell + API from one local origin in a frameless window.
+    """Serve the shell + API from one local origin in a native OS window.
 
     The only js_api surface is the quit hook; all data/layout flows over HTTP
     and the in-app #fsBrowserModal (no native dialogs for picking folders).
+    On macOS the NSWindow is ALWAYS created with the native Titled frame
+    (frameless=False) so AppKit initializes native fullscreen titlebar/menu
+    tracking from birth; the Half-Screen Start Page looks chromeless via
+    FullSizeContentView + a transparent titlebar + hidden traffic lights
+    (see ``_apply_launcher_style``).  The Workspace shows the real macOS
+    traffic lights / Windows min-max-close in a native titlebar strip ABOVE
+    the webview, never over the HTML toolbar.
     """
     _raise_fd_limit()
     from record_controller import RecordController
@@ -1401,14 +1956,25 @@ def _run_direct_ui() -> None:
 
     shell_api = _ShellApi(controller)
     menu = []
+    # macOS: ALWAYS create the NSWindow with frameless=False.  pywebview's
+    # frameless flag sticks on BrowserView.frameless and a frameless/borderless
+    # NSWindow breaks AppKit's first fullscreen titlebar tracking (the 3-dot
+    # slide-down titlebar only appeared after Esc + re-entering fullscreen).
+    # The Half-Screen Start Page is made chromeless on load via
+    # FullSizeContentView + transparent titlebar + hidden traffic lights while
+    # NSWindowStyleMaskTitled stays ON (see _apply_launcher_style).  Windows /
+    # Linux keep the frameless Half-Screen card (chrome is managed by
+    # _winforms_apply_mode / GWL_STYLE).
+    launch_fullscreen = shell_api._start_page_fullscreen()
+    create_frameless = False if sys.platform == "darwin" else (not launch_fullscreen)
     window = webview.create_window(
-        "AIoScout — TFLite Training",
+        "AIoScout",
         f"http://127.0.0.1:{port}/",
         width=1040,
         height=680,
         min_size=(960, 640),
         resizable=True,
-        frameless=True,
+        frameless=create_frameless,
         easy_drag=False,
         js_api=shell_api,
     )
@@ -1428,8 +1994,9 @@ def _run_direct_ui() -> None:
             pass
 
     def _on_loaded() -> None:
-        # Launcher is pure Borderless (mask 0) with an opaque, square content
-        # view; native fullscreen is entered only by enter_workspace_window.
+        # Half-Screen Start Page: chromeless card (Titled mask + FullSizeContentView
+        # + transparent titlebar + hidden traffic lights — never borderless).
+        # Full-Screen Start Page: real native titlebar (see enter_launcher_window).
         shell_api._configure_native_window(window)
         if shell_api._window_mode == "launcher":
             shell_api.enter_launcher_window()
@@ -1454,11 +2021,20 @@ def _run_direct_ui() -> None:
             shell_api._show_system_menu_bar("loaded")
         if sys.platform == "darwin":
             try:
-                from AppKit import NSWindowDidExitFullScreenNotification
+                from AppKit import (
+                    NSWindowDidEnterFullScreenNotification,
+                    NSWindowDidExitFullScreenNotification,
+                )
                 from Foundation import NSNotificationCenter
 
                 native = getattr(window, "native", None) or getattr(window, "_window", None)
                 if native is not None:
+                    NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+                        NSWindowDidEnterFullScreenNotification,
+                        native,
+                        None,
+                        lambda note: shell_api.on_window_entered_fullscreen(),
+                    )
                     NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
                         NSWindowDidExitFullScreenNotification,
                         native,
@@ -1466,7 +2042,7 @@ def _run_direct_ui() -> None:
                         lambda note: shell_api.on_window_restored(),
                     )
             except Exception as exc:
-                _direct_log(f"fullscreen exit observer failed: {exc}")
+                _direct_log(f"fullscreen observer failed: {exc}")
         mounted = "true" if sys.platform == "darwin" else "false"
         try:
             window.evaluate_js(f"window.AIoScoutNativeMenu && window.AIoScoutNativeMenu.setNativeMenuMounted({mounted})")

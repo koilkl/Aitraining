@@ -70,7 +70,14 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from camera_permission import ensure_camera_access, get_camera_access_status
-from serial_device import SerialFrameReader, list_serial_ports, parse_sync_header
+from serial_device import (
+    DEFAULT_BAUD as DEFAULT_SERIAL_BAUD,
+    MODE_GRAY as SERIAL_MODE_GRAY,
+    MODE_RGB as SERIAL_MODE_RGB,
+    SerialFrameReader,
+    list_serial_ports,
+    parse_sync_header,
+)
 from dataset_io import (
     DEFAULT_IMG_SIZE_BY_PROJECT,
     IMAGE_EXTS,
@@ -250,6 +257,275 @@ class ExportConflictError(RuntimeError):
         super().__init__(f"Export will overwrite existing files: {preview}")
 
 
+class InvalidNameError(ValueError):
+    """A project / model / array name is not a valid C++ identifier.
+
+    Raised by `_export_run` (the HTTP handler turns it into a 400 JSON
+    response carrying `code`), so direct callers get the same rule the
+    endpoints enforce.
+    """
+
+    def __init__(self, message: str, code: str = "INVALID_NAME") -> None:
+        self.code = code
+        super().__init__(message)
+
+
+# ── C++ identifier name rule (project folders + export names) ───────────────
+# A project folder name is also the .tmproj base, and the export feeds
+# model_name / array_name into the generated Arduino sources as a file base,
+# an include guard and a C array symbol.  `.`, `-`, spaces or a leading digit
+# break that compilation, so the backend enforces the strict identifier rule
+# the SPA validates in real time instead of silently rewriting the name.
+_CPP_IDENTIFIER_MAX = 64
+_CPP_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _is_valid_cpp_identifier(value: Any) -> bool:
+    text = value if isinstance(value, str) else ("" if value is None else str(value))
+    return (
+        bool(text)
+        and len(text) <= _CPP_IDENTIFIER_MAX
+        and _CPP_IDENTIFIER_RE.fullmatch(text) is not None
+    )
+
+
+def _cpp_identifier_error(label: str) -> str:
+    return (
+        f"{label} must start with a letter or underscore and use only "
+        f"letters, digits and underscores (max {_CPP_IDENTIFIER_MAX} characters)."
+    )
+
+
+def _project_exists_error() -> Dict[str, Any]:
+    """The one ALREADY_EXISTS payload /project/new returns for a taken folder."""
+    return {
+        "ok": "0",
+        "code": "ALREADY_EXISTS",
+        "error": "Project folder already exists. Please choose another name.",
+        "status": 409,
+    }
+
+
+# ── ESP32-P4 MCU Flash budget ───────────────────────────────────────────────
+# The P4 boards have 8 MB of Flash, shared by firmware code and the model
+# array (PSRAM only holds the tensor arena).  Reserving 1 MB for firmware
+# code leaves 7 MB for the quantized .tflite — anything larger cannot be
+# flashed into the MCU, so exports are refused and 04 PREVIEW shows red.
+MAX_MCU_MODEL_BYTES = 7 * 1024 * 1024  # 7,340,032 bytes
+_MCU_MODEL_LIMIT_MB = MAX_MCU_MODEL_BYTES / (1024.0 * 1024.0)
+
+
+class ModelTooLargeError(RuntimeError):
+    """The .tflite is larger than the ESP32-P4 MCU Flash budget (7 MB)."""
+
+    def __init__(self, size_bytes: int) -> None:
+        self.size_bytes = int(size_bytes)
+        super().__init__(
+            "Model is too large for MCU Flash "
+            f"({_model_size_mb(self.size_bytes):.2f} MB > "
+            f"{_MCU_MODEL_LIMIT_MB:.2f} MB limit). "
+            "Reduce model size or input resolution and retrain."
+        )
+
+
+def _model_size_mb(size_bytes: int) -> float:
+    return float(int(size_bytes or 0)) / (1024.0 * 1024.0)
+
+
+def _model_too_large_reason(size_bytes: int) -> str:
+    return (
+        f"Model size ({_model_size_mb(size_bytes):.2f} MB) exceeds the "
+        f"{_MCU_MODEL_LIMIT_MB:.2f} MB ESP32-P4 Flash limit."
+    )
+
+
+def _model_health_status(
+    *,
+    trained: bool,
+    tflite_size_bytes: int,
+    dataset_dirty: bool,
+    error: str = "",
+    stale_reason: str = "",
+) -> Tuple[str, str]:
+    """The canonical 04 PREVIEW health string and its reason.
+
+    untrained -> no trained .tflite exists yet
+    red       -> training error, or the .tflite is over the MCU Flash limit
+    yellow    -> valid model, but the dataset changed since the training
+    green     -> valid model, in sync with the dataset
+    """
+    size = int(tflite_size_bytes or 0)
+    if error:
+        return "red", f"Training error: {error}"
+    if not trained:
+        return "untrained", ""
+    if size > MAX_MCU_MODEL_BYTES:
+        return "red", _model_too_large_reason(size)
+    if dataset_dirty:
+        return "yellow", (
+            stale_reason
+            or "Dataset changed since the last training — retrain to update the model."
+        )
+    return "green", ""
+
+
+def _read_json_dict(path: Any) -> Optional[Dict[str, Any]]:
+    """Read a JSON object from `path`; None on any error or non-object."""
+    try:
+        loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _meta_tflite_path(meta: Any) -> Optional[Path]:
+    """The .tflite path a model meta dict points at, or None."""
+    if not isinstance(meta, dict):
+        return None
+    raw = str(meta.get("tflite_path") or "").strip()
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except Exception:
+        return None
+
+
+def _model_identity(meta: Any) -> str:
+    """Canonical identity of the model a meta dict points at: its .tflite file.
+
+    Two metas (e.g. tm_train_latest.json and a deployed.json copy of it)
+    point at the same model when this is equal — the /models/list dedupes
+    on it so one file is never listed twice.
+    """
+    tflite = _meta_tflite_path(meta)
+    if tflite is None:
+        return ""
+    try:
+        return str(tflite.resolve())
+    except Exception:
+        return str(tflite)
+
+
+# ── 04 PREVIEW filter presets ───────────────────────────────────────────────
+# A preset is a named combination of the Preview Dark/Lum sliders and the
+# four OOD gates.  The SPA exposes 5 preset slots (Slot #1–#5); the backend
+# enforces the same cap and clamps every field so a malformed payload can
+# never poison the persisted project state.  Defaults mirror /preview/ood.
+FILTER_PRESETS_MAX = 5
+
+
+def _sanitize_filter_presets(value: Any, limit: int = FILTER_PRESETS_MAX) -> List[Dict[str, Any]]:
+    """Sanitize the saved Preview filter presets.
+
+    Each entry becomes ``{id, name, timestamp, dark, lum, maxProb, entropy,
+    signMin, signMax}`` with its numbers clamped to the slider/OOD range
+    (dark/lum 0-255, maxProb/entropy 0-1, signMin/signMax 0-100).  Non-list
+    input or non-dict entries are dropped.  More than ``limit`` entries ->
+    the newest ``limit`` are kept (by `timestamp`, sorted newest-first).
+    """
+    if not isinstance(value, list):
+        return []
+
+    def _clamp_num(raw: Any, default: float, lo: float, hi: float) -> float:
+        try:
+            num = float(raw)
+        except (TypeError, ValueError):
+            return float(default)
+        if math.isnan(num) or math.isinf(num):
+            return float(default)
+        return float(max(lo, min(hi, num)))
+
+    def _clamp_int(raw: Any, default: int, lo: int, hi: int) -> int:
+        return int(round(_clamp_num(raw, float(default), float(lo), float(hi))))
+
+    out: List[Dict[str, Any]] = []
+    for index, raw in enumerate(value):
+        if not isinstance(raw, dict):
+            continue
+        preset_id = str(raw.get("id") or "").strip()[:64] or f"preset_{index + 1}"
+        name = str(raw.get("name") or "").strip()[:64] or f"Preset {index + 1}"
+        ts_raw = raw.get("timestamp")
+        if ts_raw is None or isinstance(ts_raw, bool):
+            timestamp: Any = ""
+        elif isinstance(ts_raw, (int, float)):
+            timestamp = int(ts_raw)
+        else:
+            timestamp = str(ts_raw).strip()[:64]
+        dark = _clamp_int(raw.get("dark"), 0, 0, 255)
+        lum = _clamp_int(raw.get("lum"), 100, 0, 255)
+        max_prob = _clamp_num(raw.get("maxProb"), 0.40, 0.0, 1.0)
+        entropy = _clamp_num(raw.get("entropy"), 0.85, 0.0, 1.0)
+        sign_min = _clamp_num(raw.get("signMin"), 0.3, 0.0, 100.0)
+        sign_max = _clamp_num(raw.get("signMax"), 70.0, 0.0, 100.0)
+        if sign_min > sign_max:
+            sign_min, sign_max = sign_max, sign_min
+        out.append({
+            "id": preset_id,
+            "name": name,
+            "timestamp": timestamp,
+            "dark": dark,
+            "lum": lum,
+            "maxProb": max_prob,
+            "entropy": entropy,
+            "signMin": sign_min,
+            "signMax": sign_max,
+        })
+
+    def _newest_key(entry: Dict[str, Any]) -> Tuple[int, float, str]:
+        ts = entry.get("timestamp")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            return (1, float(ts), "")
+        text = str(ts or "")
+        try:
+            return (1, float(text.strip()), "")
+        except Exception:
+            return (0, 0.0, text)
+
+    out.sort(key=_newest_key, reverse=True)
+    if limit and limit > 0:
+        out = out[: int(limit)]
+    return out
+
+
+def _export_runtime_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Preview-time OOD + preprocessing thresholds for the device export.
+
+    Shared by POST /export/run and POST /export/flash: the SPA forwards its
+    live Preview values so model_settings.h carries the thresholds the user
+    actually sees.  Defaults mirror the predict endpoint so an export never
+    ships a None / unset value.
+    """
+    def _num(key, default, cast=float):
+        raw = payload.get(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            return cast(raw)
+        except (TypeError, ValueError):
+            return default
+    # OOD MAX PROB is the single probability threshold: the exported
+    # kSignMatchMinProb must equal kOodMaxProbMin.
+    ood_max_prob = _num("ood_max_prob", 0.40)
+    return {
+        "ood_sign_min": _num("ood_sign_min", 0.3),
+        "ood_sign_max": _num("ood_sign_max", 70.0),
+        "ood_max_prob": ood_max_prob,
+        "ood_entropy_max": _num("ood_entropy_max", 0.85),
+        "bg_dark_thresh": _num("bg_dark_thresh", 0, cast=int),
+        "bg_lum_thresh": _num("bg_lum_thresh", 100, cast=int),
+        # sign_ocr only.  String/None pass through; _export_run normalises
+        # them and falls back to the TrainConfig when the SPA did not send
+        # them (older SPA builds).
+        "sign_sequence": payload.get("sign_sequence"),
+        "sign_sequences": payload.get("sign_sequences"),
+        "capture_frame_side": payload.get("capture_frame_side"),
+        "preprocess_frame_side": payload.get("preprocess_frame_side"),
+        "reading_order": payload.get("reading_order"),
+        "match_min_prob": ood_max_prob,
+    }
+
+
 def _is_truthy(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -340,7 +616,64 @@ _TRAIN_CFG_ENUMS = {
     "crop_mode": (CROP_MODE_AUTO_SEARCH, CROP_MODE_CENTER),
     "color_mode": ("grayscale", "rgb"),
     "optimizer": ("adam", "sgd", "rmsprop"),
+    # 03 TRAIN Advanced Parameters
+    "conv_profile": ("compact", "standard"),
+    "augment_mode": ("flip_illum", "off"),
+    "transfer_phases": ("2phase", "1phase"),
 }
+
+
+def _clamp_background_weight(raw: Any) -> float:
+    """Background Rejection Weight: multiply the `_background` class weight
+    (clamped 0.1..5.0; 1.0 = no change).  Mirrors the trainer's clamp."""
+    try:
+        value = float(raw) if raw not in (None, "") else 1.0
+    except (TypeError, ValueError):
+        value = 1.0
+    if math.isnan(value) or math.isinf(value):
+        value = 1.0
+    return float(max(0.1, min(5.0, value)))
+
+
+def _train_advanced_params(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse the 03 TRAIN "Advanced Parameters" from a /train/start cfg.
+
+    conv_profile   "compact" | "standard"            (Model Size)
+    augment_mode   "flip_illum" | "off"              (Data Augmentation;
+                   also honours the legacy boolean `augment`)
+    transfer_phases "2phase" | "1phase"              (Fine-Tuning Strategy;
+                   also honours `transfer_learning: false` -> "1phase")
+    background_weight float 0.1..5.0                 (Background Rejection Weight)
+    """
+    raw_profile = str(cfg_dict.get("conv_profile") or "").strip().lower()
+    conv_profile = "standard" if raw_profile in {"standard", "large", "full"} else "compact"
+
+    raw_aug = str(cfg_dict.get("augment_mode") or "").strip().lower()
+    if raw_aug in {"flip_illum", "flip+illum", "flip", "on"}:
+        augment_mode = "flip_illum"
+    elif raw_aug in {"off", "none", "0", "false"}:
+        augment_mode = "off"
+    elif cfg_dict.get("augment") is not None:
+        augment_mode = "flip_illum" if _is_truthy(cfg_dict.get("augment")) else "off"
+    else:
+        augment_mode = "flip_illum"
+
+    raw_tp = str(cfg_dict.get("transfer_phases") or "").strip().lower()
+    if raw_tp in {"1phase", "1-phase", "one", "single"}:
+        transfer_phases = "1phase"
+    elif raw_tp in {"2phase", "2-phase", "two"}:
+        transfer_phases = "2phase"
+    elif cfg_dict.get("transfer_learning") is not None:
+        transfer_phases = "2phase" if _is_truthy(cfg_dict.get("transfer_learning")) else "1phase"
+    else:
+        transfer_phases = "2phase"
+
+    return {
+        "conv_profile": conv_profile,
+        "augment_mode": augment_mode,
+        "transfer_phases": transfer_phases,
+        "background_weight": _clamp_background_weight(cfg_dict.get("background_weight")),
+    }
 
 
 def _train_cfg_schema() -> Dict[str, Any]:
@@ -1325,7 +1658,10 @@ def _recent_project_entry(path: Path) -> Dict[str, Any]:
             "fps": 8,
             "camera": "ESP32-P4 Serial or USB Webcam (UVC)",
             "port": "",
-            "baud": 115200,
+            # Default USB stream baud — the ESP32-P4 sketches boot their
+            # debug/stream port at 921600 (kDebugBaud).  A Project Settings
+            # override still wins (sent back via /live/config serial_baud).
+            "baud": int(DEFAULT_SERIAL_BAUD),
             "syncWord": "AA 55 AA",
             "ood": {"maxProb": 0.40, "entropy": 0.85, "signMin": 0.3, "signMax": 70},
             "emnist": {
@@ -1516,6 +1852,37 @@ def _recent_mru_save(entries: List[Dict[str, Any]]) -> None:
         payload = {"version": 1, "projects": list(entries)[:200]}
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
+    except Exception:
+        pass
+
+
+def _recent_cleared_marker_path() -> Path:
+    return Path(app_data_dir()) / "recent_projects_cleared.json"
+
+
+def _recent_cleared_before() -> float:
+    """Epoch before which Recent entries are hidden (set by clear).
+
+    POST /projects/recent/clear empties the MRU and stamps this marker.  The
+    Recent list then hides every scanned project whose effective mtime is
+    <= the marker, so the list stays [] until a project is newly created
+    (newer mtime) or opened (fresh MRU entry, `at` > marker).
+    """
+    try:
+        raw = json.loads(_recent_cleared_marker_path().read_text(encoding="utf-8"))
+        return float((raw or {}).get("cleared_before") or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _recent_mark_cleared(ts: Optional[float] = None) -> None:
+    try:
+        path = _recent_cleared_marker_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"cleared_before": float(time.time() if ts is None else ts)}) + "\n",
+            encoding="utf-8",
+        )
     except Exception:
         pass
 
@@ -1757,6 +2124,47 @@ def _logs_tail(lines: int = 80) -> Dict[str, Any]:
     return {"ok": "1", "path": "", "lines": []}
 
 
+def _sanitize_settings_for_export(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """global_settings.json with the user's home directory collapsed to ~.
+
+    Keeps the diagnostics bundle useful (projectsRoot, appearance, retention)
+    without leaking the absolute user paths of whoever hit "Export
+    diagnostics".
+    """
+    try:
+        home = str(Path.home())
+    except Exception:
+        home = ""
+    out: Dict[str, Any] = {}
+    for key, value in (settings or {}).items():
+        if isinstance(value, str) and home and home in value:
+            out[key] = value.replace(home, "~")
+        else:
+            out[key] = value
+    return out
+
+
+def _reveal_in_os(target: Path) -> bool:
+    """Open `target` in the OS file manager (Finder / Explorer / xdg-open).
+
+    Returns True when the launch was issued — or deliberately skipped in
+    headless mode (env AIOSCOUT_HEADLESS=1 makes this a safe no-op so tests
+    never bounce Finder).  False on launch failure.
+    """
+    if str(os.environ.get("AIOSCOUT_HEADLESS") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        elif os.name == "nt":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return True
+    except Exception:
+        return False
+
+
 def _fs_is_hidden(path: Path) -> bool:
     """Dot-prefixed OR the platform's own hidden attribute."""
     name = path.name
@@ -1893,6 +2301,13 @@ def _recent_projects_payload(limit: int = 50, show_hidden: Optional[bool] = None
     allow_temp = _allow_ephemeral_projects()
 
     mru = _recent_mru_load()
+    # POST /projects/recent/clear leaves a "cleared before" marker: entries
+    # older than it stay hidden until a project is newly opened/created.
+    # (MRU `at` is an integer second, so compare at second granularity; the
+    # clear also empties the MRU file itself, this is the safety net.)
+    cleared_before = _recent_cleared_before()
+    if cleared_before:
+        mru = [e for e in mru if float(e.get("at") or 0.0) >= float(int(cleared_before))]
     roots: List[Path] = []
     seen_roots: set = set()
 
@@ -1937,7 +2352,7 @@ def _recent_projects_payload(limit: int = 50, show_hidden: Optional[bool] = None
     paths: List[Path] = []
     seen: set = set()
 
-    def add_path(raw: Any) -> None:
+    def add_path(raw: Any, *, from_mru: bool = False) -> None:
         try:
             if Path(str(raw or "")).expanduser().is_symlink():
                 return
@@ -1959,6 +2374,11 @@ def _recent_projects_payload(limit: int = 50, show_hidden: Optional[bool] = None
             if not allow_temp and _is_ephemeral_path(p):
                 return
             if not show_hidden and _recent_has_hidden_part(p, root=p.parent.parent):
+                return
+            # The "clear Recent" marker hides everything scanned from disk
+            # that predates it; a project opened AFTER the clear comes back
+            # through the (fresh) MRU, so from_mru entries are exempt.
+            if not from_mru and cleared_before and _project_effective_mtime(p) <= cleared_before:
                 return
             key = str(p)
             if key in seen:
@@ -1998,7 +2418,7 @@ def _recent_projects_payload(limit: int = 50, show_hidden: Optional[bool] = None
             continue
 
     for entry in mru:
-        add_path(entry.get("path"))
+        add_path(entry.get("path"), from_mru=True)
 
     live = {str(p) for p in paths}
     pruned = [entry for entry in mru if str(entry.get("path")) in live]
@@ -2163,6 +2583,13 @@ class RecordController:
         self._train_cancels: Dict[str, threading.Event] = {}
         self._preview: Dict[str, Dict[str, Any]] = {}
         self._preview_locks: Dict[str, threading.Lock] = {}
+        # Per-session model chosen via POST /models/select: "latest",
+        # "deployed", or a runs/<folder> id.  Absent/"" = the default
+        # resolution (a DISTINCT deployed pin, else latest).
+        self._model_selection: Dict[str, str] = {}
+        # Serialises read-modify-write of the workspace tm_project_state.json
+        # sidecar between the Timer-driven meta commit and /preview/presets.
+        self._state_file_lock = threading.Lock()
         # The most recent uploaded Preview image per session.  /preview/upload
         # keeps it so a Dark/Lum slider move or an ROI/Orig tab switch can
         # re-run inference on the SAME picture without re-uploading it; the
@@ -2588,7 +3015,18 @@ class RecordController:
         else:
             project_type = PROJECT_TYPE_IMAGE
         raw_name = str(payload.get("folderName") or payload.get("name") or "untitled_project").strip()
-        name = re.sub(r"[^\w.-]+", "_", raw_name).strip("._-")[:64] or "untitled_project"
+        # The folder name is the .tmproj base and ends up as a C++ identifier
+        # downstream — reject anything the old sanitizer would have papered
+        # over (`-`, `.`, spaces, a leading digit, > 64 chars) instead of
+        # silently rewriting the user's name.
+        if not _is_valid_cpp_identifier(raw_name):
+            return {
+                "ok": "0",
+                "code": "INVALID_NAME",
+                "error": _cpp_identifier_error("Project name"),
+                "status": 400,
+            }
+        name = raw_name
         parent_raw = payload.get("parent") or _load_global_settings().get("projectsRoot")
         parent = _fs_expand_path(parent_raw)
         if parent is None:
@@ -2597,8 +3035,13 @@ class RecordController:
         if not _fs_path_allowed(parent, allow_missing_parent=True):
             return {"ok": "0", "error": "Parent directory is outside the allowed workspace.", "status": 403}
         folder = (parent / name).resolve()
-        if folder.exists() and any(folder.iterdir()):
-            return {"ok": "0", "error": "A project folder already exists there.", "status": 409}
+        # The disk is the source of truth, not the SPA's state.projects: any
+        # entry already at <parent>/<folderName> — a real project, an empty
+        # leftover or even a stray file — is a conflict.  The old code only
+        # rejected non-empty folders (silently replacing an empty one, and
+        # raising on a file).
+        if folder.exists():
+            return _project_exists_error()
         # Build the whole project in a transactional sibling and swap it in
         # only after the archive is valid — a failed create leaves no
         # half-written project folder behind.
@@ -2662,10 +3105,10 @@ class RecordController:
             return {"ok": "0", "error": f"Unable to write project archive: {e}", "status": 400}
         try:
             if folder.exists():
-                if any(folder.iterdir()):
-                    _fs_safe_rmtree(staging)
-                    return {"ok": "0", "error": "A project folder already exists there.", "status": 409}
-                _fs_safe_rmtree(folder)
+                # A folder appeared while the archive was being staged —
+                # refuse it the same way instead of replacing it.
+                _fs_safe_rmtree(staging)
+                return _project_exists_error()
             os.replace(staging, folder)
         except Exception as e:
             _fs_safe_rmtree(staging)
@@ -2676,7 +3119,7 @@ class RecordController:
         cfg = SessionConfig(
             dataset_root=dataset_root,
             serial_port="",
-            serial_baud=115200,
+            serial_baud=int(DEFAULT_SERIAL_BAUD),
             serial_sync="AA 55 AA",
             serial_frame_side=96,
             serial_channels=1,
@@ -2789,6 +3232,21 @@ class RecordController:
                 _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
                 return
             _send_json(req, {"ok": "1", "backups": backups}, cors=True)
+            return
+        if path == "/models/list":
+            # Every trained model 04 PREVIEW can run: latest, a distinct
+            # deployed pin, and archived runs — each with its health and
+            # whether it is the active one (the model preview/export use).
+            session_id = (qs.get("session") or [""])[0]
+            if not session_id:
+                _send_json(req, {"ok": "0", "error": "missing session"}, status=400, cors=True)
+                return
+            try:
+                payload_models = self._models_list_payload(session_id)
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                return
+            _send_json(req, {"ok": "1", **payload_models}, cors=True)
             return
         if path == "/project/state":
             session_id = (qs.get("session") or [""])[0]
@@ -3247,6 +3705,50 @@ class RecordController:
             # Sample filenames are immutable in practice, so allow browser-side
             # caching to avoid re-downloading the same thumbnail on every re-render.
             _send_png(req, png, cors=True, cache_control="private, max-age=86400, immutable")
+            return
+        if path == "/sample_processed":
+            # 02 EDIT "Processed" gallery: the processed PNG for one sample,
+            # produced by the SAME authoritative pipeline as
+            # POST /preprocess/preview (persisted class + sample configs,
+            # sign_sequences / reading_order) and served as image/png bytes.
+            # `v` is an optional cache-buster chosen by the caller: with it the
+            # URL's bytes are immutable (the v changes whenever the sample or
+            # its preprocess config is edited).
+            session_id = (qs.get("session") or [""])[0]
+            class_name = (qs.get("class") or [""])[0]
+            filename = (qs.get("filename") or [""])[0]
+            if not session_id or not class_name or not filename:
+                _send_json(req, {"ok": "0", "error": "missing params"}, status=400, cors=True)
+                return
+            cfg = self._configs.get(session_id)
+            if cfg is None:
+                _send_json(req, {"ok": "0", "error": "missing config"}, status=400, cors=True)
+                return
+            try:
+                png = self._sample_processed_png(
+                    cfg.dataset_root,
+                    class_name,
+                    filename,
+                    project_type=str(cfg.project_type),
+                    out_size=int(cfg.img_size),
+                )
+            except FileNotFoundError:
+                _send_json(req, {"ok": "0", "error": "sample not found"}, status=404, cors=True)
+                return
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                return
+            has_version = bool(str((qs.get("v") or [""])[0]).strip())
+            _send_png(
+                req,
+                png,
+                cors=True,
+                cache_control=(
+                    "private, max-age=86400, immutable"
+                    if has_version
+                    else "private, max-age=0, must-revalidate"
+                ),
+            )
             return
         if path == "/preview":
             session_id = (qs.get("session") or [""])[0]
@@ -3921,12 +4423,15 @@ class RecordController:
             "/train/config",
             "/train/recommend",
             "/export/run",
+            "/export/flash",
             "/dataset/export",
             "/project/save",
+            "/project/save_as",
             "/project/touch",
             "/project/open",
             "/project/bind",
             "/project/reset",
+            "/projects/recent/clear",
             "/backup/restore",
             "/backup/restore_class",
             "/backup/delete",
@@ -3941,6 +4446,7 @@ class RecordController:
             "/classes/seed_emnist",
             "/preprocess/preview",
             "/preview/ood",
+            "/preview/presets",
             "/preview/predict_upload",
             "/preview/upload",
             "/preview/upload_path",
@@ -3950,9 +4456,12 @@ class RecordController:
             "/fs/mkdir",
             "/fs/validate",
             "/project/new",
+            "/models/select",
             "/settings/global",
             "/system/eula/accept",
             "/system/camera_permission",
+            "/system/diagnostics",
+            "/system/reveal",
             "/live/config",
             "/live/activate",
             "/live/close",
@@ -4041,6 +4550,41 @@ class RecordController:
             status = int(result.pop("status", 200) or 200)
             _send_json(req, result, status=status, cors=True)
             return
+        if path == "/models/select":
+            # Switch which trained model 04 PREVIEW runs and /export/run
+            # exports.  model_id is a /models/list id: "latest", "deployed",
+            # or an archived run folder name under runs/.
+            session_id = str(payload.get("session") or "").strip()
+            model_id = str(payload.get("model_id") or "").strip()
+            if not session_id or not model_id:
+                _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
+                return
+            with self._lock:
+                cfg = self._configs.get(session_id)
+            if cfg is None:
+                _send_json(req, {"ok": "0", "error": "missing config"}, status=400, cors=True)
+                return
+            if self._resolve_model_id(cfg, model_id) is None:
+                _send_json(
+                    req,
+                    {"ok": "0", "code": "MODEL_NOT_FOUND", "error": f"Unknown model id: {model_id}"},
+                    status=400,
+                    cors=True,
+                )
+                return
+            with self._lock:
+                self._model_selection[session_id] = model_id
+                # Drop the cached interpreter + frame signature so the very
+                # next predict / upload re-runs against the newly chosen model.
+                self._preview.pop(session_id, None)
+                self._preview_sig.pop(session_id, None)
+            try:
+                models_payload = self._models_list_payload(session_id)
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                return
+            _send_json(req, {"ok": "1", "model_id": model_id, **models_payload}, cors=True)
+            return
         if path == "/settings/global":
             try:
                 settings = _save_global_settings(payload)
@@ -4074,6 +4618,69 @@ class RecordController:
                 _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
                 return
             _send_json(req, {"ok": "1", "accepted": bool(accepted)}, cors=True)
+            return
+        if path == "/system/diagnostics":
+            # Support bundle: timestamped AIoScout_Diagnostics_<stamp>.zip
+            # with environment metadata, the sanitized global settings, the
+            # log tail and a summary of the active projects — never the
+            # user's photos or model bytes.
+            raw_dir = str(payload.get("output_dir") or payload.get("outputDir") or "").strip()
+            out_dir = _fs_expand_path(raw_dir or str(app_data_dir()))
+            if out_dir is None or not _fs_path_allowed(out_dir, allow_missing_parent=True):
+                _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
+                return
+            try:
+                zip_path = self._write_diagnostics_bundle(out_dir)
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                return
+            _send_json(req, {"ok": "1", "path": str(zip_path), "zip_path": str(zip_path)}, cors=True)
+            return
+        if path == "/system/reveal":
+            # Open a folder/file in the OS file manager (Finder / Explorer /
+            # xdg-open).  The path is validated against the system denylist.
+            raw_path = str(payload.get("path") or "").strip()
+            target = _fs_expand_path(raw_path)
+            if target is None:
+                _send_json(req, {"ok": "0", "error": "missing path"}, status=400, cors=True)
+                return
+            if _fs_path_denied(target) or not _fs_path_allowed(target, allow_missing_parent=True):
+                _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
+                return
+            if not target.exists():
+                # 04 PREVIEW "Open ↗" targets <project>/exports[/<model_id>/]
+                # BEFORE the first export has created it.  A missing folder on
+                # an exports/ path is created so Finder / Explorer opens it
+                # cleanly; any other missing path stays an error.
+                try:
+                    in_exports = any(part.lower() == "exports" for part in target.parts)
+                except Exception:
+                    in_exports = False
+                if in_exports:
+                    try:
+                        target.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                        return
+                if not target.exists():
+                    _send_json(req, {"ok": "0", "error": "path not found"}, status=404, cors=True)
+                    return
+            if not _reveal_in_os(target):
+                _send_json(req, {"ok": "0", "error": "Unable to open the file manager."}, status=400, cors=True)
+                return
+            _send_json(req, {"ok": "1", "revealed": str(target)}, cors=True)
+            return
+        if path == "/projects/recent/clear":
+            # Clear the Recent list: empty the persistent MRU and stamp the
+            # "cleared before" marker so the disk scan stays hidden until a
+            # project is newly created (or opened, which re-touches the MRU).
+            try:
+                _recent_mru_save([])
+                _recent_mark_cleared()
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                return
+            _send_json(req, {"ok": "1", "cleared": "1"}, cors=True)
             return
         if path == "/system/camera_permission":
             request_access = bool(payload.get("request"))
@@ -4879,6 +5486,29 @@ class RecordController:
                 "match_min_prob": max_prob,
             }, cors=True)
             return
+        if path == "/preview/presets":
+            # 04 PREVIEW filter presets: up to 5 saved Dark/Lum/OOD combos,
+            # persisted into the workspace tm_project_state.json.  Live
+            # preview thresholds are NOT training inputs, so this must never
+            # mark the dataset dirty (dataset_dirty_since_train stays as is).
+            session_id = str(payload.get("session") or "").strip()
+            if not session_id:
+                _send_json(req, {"ok": "0", "error": "missing session"}, status=400, cors=True)
+                return
+            with self._lock:
+                sess_cfg = self._configs.get(session_id)
+            if sess_cfg is None:
+                _send_json(req, {"ok": "0", "error": "missing config"}, status=400, cors=True)
+                return
+            try:
+                presets = self._filter_presets_store(
+                    sess_cfg.dataset_root, payload.get("presets")
+                )
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                return
+            _send_json(req, {"ok": "1", "filter_presets": presets}, cors=True)
+            return
         if path == "/preview/predict_upload":
             session_id = str(payload.get("session") or "").strip()
             image_b64 = str(payload.get("image_b64") or "").strip()
@@ -5396,36 +6026,7 @@ class RecordController:
             overwrite = _is_truthy(payload.get("overwrite"))
             # Preview-time OOD + preprocessing thresholds, forwarded from the
             # SPA so the device export stamps them into model_settings.h.
-            # Defaults mirror the predict endpoint so an export never ships a
-            # None / unset value.
-            def _num(key, default, cast=float):
-                raw = payload.get(key)
-                if raw is None or str(raw).strip() == "":
-                    return default
-                try:
-                    return cast(raw)
-                except (TypeError, ValueError):
-                    return default
-            # OOD MAX PROB is the single probability threshold: the exported
-            # kSignMatchMinProb must equal kOodMaxProbMin.
-            ood_max_prob = _num("ood_max_prob", 0.40)
-            runtime_config = {
-                "ood_sign_min": _num("ood_sign_min", 0.3),
-                "ood_sign_max": _num("ood_sign_max", 70.0),
-                "ood_max_prob": ood_max_prob,
-                "ood_entropy_max": _num("ood_entropy_max", 0.85),
-                "bg_dark_thresh": _num("bg_dark_thresh", 0, cast=int),
-                "bg_lum_thresh": _num("bg_lum_thresh", 100, cast=int),
-                # sign_ocr only.  String/None pass through; _export_run
-                # normalises them and falls back to the TrainConfig when the
-                # SPA did not send them (older SPA builds).
-                "sign_sequence": payload.get("sign_sequence"),
-                "sign_sequences": payload.get("sign_sequences"),
-                "capture_frame_side": payload.get("capture_frame_side"),
-                "preprocess_frame_side": payload.get("preprocess_frame_side"),
-                "reading_order": payload.get("reading_order"),
-                "match_min_prob": ood_max_prob,
-            }
+            runtime_config = _export_runtime_config(payload)
             if not session_id or not export_dir:
                 _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
                 return
@@ -5441,7 +6042,26 @@ class RecordController:
                     array_name=array_name,
                     overwrite=overwrite,
                     runtime_config=runtime_config,
+                    # Optional one-shot override: export this /models/list id
+                    # instead of the session's active model.
+                    model_id=str(payload.get("model_id") or "").strip() or None,
                 )
+            except ModelTooLargeError as e:
+                _send_json(
+                    req,
+                    {"ok": "0", "code": "MODEL_TOO_LARGE", "error": str(e)},
+                    status=400,
+                    cors=True,
+                )
+                return
+            except InvalidNameError as e:
+                _send_json(
+                    req,
+                    {"ok": "0", "code": e.code, "error": str(e)},
+                    status=400,
+                    cors=True,
+                )
+                return
             except ExportConflictError as e:
                 _send_json(
                     req,
@@ -5460,6 +6080,68 @@ class RecordController:
                 return
             out_dir, legacy_removed = out_dir
             _send_json(req, {"ok": "1", "export_dir": str(out_dir), "legacy_removed": legacy_removed}, cors=True)
+            return
+        if path == "/export/flash":
+            # One-click "Flash Code": stage the exact /export/run bundle for
+            # the selected model (overwrite=True), then hand the staged
+            # directory to the board-flashing hook.  Payload = the /export/run
+            # payload plus model_id / serial_port / serial_baud.
+            session_id = str(payload.get("session") or "").strip()
+            export_dir = str(payload.get("export_dir") or "").strip()
+            model_name = str(payload.get("model_name") or "model").strip() or "model"
+            array_name = str(payload.get("array_name") or "g_model").strip() or "g_model"
+            serial_port = str(payload.get("serial_port") or "").strip()
+            try:
+                serial_baud = int(float(str(payload.get("serial_baud") or "").strip() or DEFAULT_SERIAL_BAUD))
+            except (TypeError, ValueError):
+                serial_baud = int(DEFAULT_SERIAL_BAUD)
+            runtime_config = _export_runtime_config(payload)
+            if not session_id or not export_dir:
+                _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
+                return
+            export_target = _fs_expand_path(export_dir)
+            if export_target is None or not _fs_path_allowed(export_target, allow_missing_parent=True):
+                _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
+                return
+            try:
+                out_dir, _legacy_removed = self._export_run(
+                    session_id=session_id,
+                    export_dir=export_target,
+                    model_name=model_name,
+                    array_name=array_name,
+                    overwrite=True,   # one-click staging always refreshes the bundle
+                    runtime_config=runtime_config,
+                    model_id=str(payload.get("model_id") or "").strip() or None,
+                )
+            except ModelTooLargeError as e:
+                _send_json(
+                    req,
+                    {"ok": "0", "code": "MODEL_TOO_LARGE", "error": str(e)},
+                    status=400,
+                    cors=True,
+                )
+                return
+            except InvalidNameError as e:
+                _send_json(
+                    req,
+                    {"ok": "0", "code": e.code, "error": str(e)},
+                    status=400,
+                    cors=True,
+                )
+                return
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                return
+            with self._lock:
+                cfg = self._configs.get(session_id)
+            project_type = str(getattr(cfg, "project_type", PROJECT_TYPE_IMAGE) or PROJECT_TYPE_IMAGE)
+            hook_result = self._flash_board_hook(
+                Path(out_dir), serial_port, serial_baud, project_type
+            )
+            # HTTP 200: the staging itself succeeded — the hook's payload
+            # (e.g. FLASH_NOT_CONFIGURED + the staged export_dir) is the
+            # clean status the UI shows.
+            _send_json(req, dict(hook_result) if isinstance(hook_result, dict) else {"ok": "0", "error": "flash hook failed"}, status=200, cors=True)
             return
         if path == "/project/save":
             session_id = str(payload.get("session") or "").strip()
@@ -5493,6 +6175,58 @@ class RecordController:
             except Exception:
                 pass
             _send_json(req, {"ok": "1", "save_path": str(out_path)}, cors=True)
+            return
+        if path == "/project/save_as":
+            # Real disk "Save Project As": copy the active project into a new
+            # self-contained folder <parent>/<folder_name>/ (dataset, runs/
+            # models, preprocess configs, plate whitelist, filter presets),
+            # write <folder_name>.tmproj and bind a fresh session to the copy.
+            session_id = str(payload.get("session") or "").strip()
+            folder_name = str(
+                payload.get("folder_name") or payload.get("folderName") or payload.get("name") or ""
+            ).strip()
+            parent_raw = payload.get("parent")
+            project_state = payload.get("project_state")
+            if not session_id or not folder_name:
+                _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
+                return
+            if not _is_valid_cpp_identifier(folder_name):
+                _send_json(
+                    req,
+                    {"ok": "0", "code": "INVALID_NAME", "error": _cpp_identifier_error("Project name")},
+                    status=400,
+                    cors=True,
+                )
+                return
+            with self._lock:
+                cfg = self._configs.get(session_id)
+            if cfg is None:
+                _send_json(req, {"ok": "0", "error": "missing config"}, status=400, cors=True)
+                return
+            parent = (
+                _fs_expand_path(parent_raw)
+                if parent_raw not in (None, "")
+                else Path(cfg.dataset_root).parent
+            )
+            if parent is None:
+                _send_json(req, {"ok": "0", "error": "Parent directory is outside the allowed workspace."}, status=403, cors=True)
+                return
+            parent = parent.resolve()
+            if not _fs_path_allowed(parent, allow_missing_parent=True):
+                _send_json(req, {"ok": "0", "error": "Parent directory is outside the allowed workspace."}, status=403, cors=True)
+                return
+            try:
+                result = self._project_save_as(
+                    session_id=session_id,
+                    folder_name=folder_name,
+                    parent=parent,
+                    project_state=project_state if isinstance(project_state, dict) else None,
+                )
+            except Exception as e:
+                _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
+                return
+            status = int(result.pop("status", 200) or 200)
+            _send_json(req, result, status=status, cors=True)
             return
         if path == "/project/touch":
             # Tier-1 flush used by the SPA on stage switch / return home /
@@ -5563,21 +6297,67 @@ class RecordController:
             _send_json(req, result, status=status, cors=True)
             return
         if path == "/project/open":
+            # Open/import an external project:
+            #   { path | open_path | folder }  — a .tmproj archive or a
+            #     project directory.  With no `session`, a clean workspace
+            #     session is created for the import; a directory is bound in
+            #     place (like /project/bind).
+            #   `session` is still accepted (older SPA): imports into that
+            #     session's workspace, exactly as before.
             session_id = str(payload.get("session") or "").strip()
-            open_path = str(payload.get("open_path") or "").strip()
-            if not session_id or not open_path:
+            open_path = str(
+                payload.get("path") or payload.get("open_path") or payload.get("folder") or ""
+            ).strip()
+            if not open_path:
                 _send_json(req, {"ok": "0", "error": "missing fields"}, status=400, cors=True)
                 return
             open_target = _fs_expand_path(open_path)
-            if open_target is None or not _fs_path_allowed(open_target):
+            if open_target is None or not _fs_path_allowed(open_target, allow_missing_parent=True):
                 _send_json(req, {"ok": "0", "error": "Selected path is a protected system directory."}, status=403, cors=True)
                 return
+            if not open_target.exists():
+                _send_json(req, {"ok": "0", "error": "project path not found"}, status=400, cors=True)
+                return
+            if open_target.is_dir():
+                # A project folder: bind it in place (dataset + archive).
+                result = self._bind_project(str(open_target), str(open_target))
+                status = int(result.pop("status", 200) or 200)
+                _send_json(req, result, status=status, cors=True)
+                return
+            if open_target.suffix.lower() != ".tmproj":
+                _send_json(req, {"ok": "0", "error": "not a .tmproj file"}, status=400, cors=True)
+                return
+            if not session_id:
+                session_id = uuid.uuid4().hex
+                self.set_config(session_id, SessionConfig(
+                    dataset_root=Path(app_data_dir()) / "workspace" / session_id / "dataset",
+                    serial_port="",
+                    serial_baud=int(DEFAULT_SERIAL_BAUD),
+                    serial_sync="AA 55 AA",
+                    serial_frame_side=96,
+                    serial_channels=1,
+                    webcam_index=0,
+                    fps=8.0,
+                    crop_box=None,
+                    img_size=96,
+                    project_type=PROJECT_TYPE_IMAGE,
+                ))
+            else:
+                with self._lock:
+                    sess_cfg = self._configs.get(session_id)
+                if sess_cfg is None:
+                    _send_json(req, {"ok": "0", "error": "missing config"}, status=400, cors=True)
+                    return
             try:
                 state = self._project_open(session_id=session_id, open_path=open_target)
             except Exception as e:
                 _send_json(req, {"ok": "0", "error": str(e)}, status=400, cors=True)
                 return
-            _send_json(req, {"ok": "1", "state": state}, cors=True)
+            try:
+                project = _recent_project_entry(open_target)
+            except Exception:
+                project = {}
+            _send_json(req, {"ok": "1", "session": session_id, "project": project, "state": state}, cors=True)
             return
         if path == "/project/reset":
             session_id = str(payload.get("session") or "").strip()
@@ -5960,6 +6740,37 @@ class RecordController:
         except Exception:
             return False
 
+    # ── 04 PREVIEW filter presets (workspace tm_project_state.json) ─────────
+    # The saved presets live in the project's Tier-1 sidecar next to
+    # dataset/ — the same file _project_meta_commit refreshes and an archive
+    # carries as tm_project_state.json.  They are live-preview settings, NOT
+    # training inputs: saving them never marks the dataset dirty.
+    def _filter_presets_load(self, dataset_root: Any) -> List[Dict[str, Any]]:
+        """The sanitized filter_presets saved in the project sidecar (or [])."""
+        try:
+            folder = Path(dataset_root).parent
+            state = _read_json_dict(folder / "tm_project_state.json") or {}
+        except Exception:
+            return []
+        return _sanitize_filter_presets(state.get("filter_presets"))
+
+    def _filter_presets_store(self, dataset_root: Any, presets: Any) -> List[Dict[str, Any]]:
+        """Sanitize + persist `presets` into the workspace sidecar.
+
+        Read-modify-write under _state_file_lock so a concurrent meta commit
+        (Timer thread) cannot drop the key; returns the sanitized list."""
+        clean = _sanitize_filter_presets(presets)
+        folder = Path(dataset_root).parent
+        state_path = folder / "tm_project_state.json"
+        with self._state_file_lock:
+            state = _read_json_dict(state_path) or {}
+            state["filter_presets"] = clean
+            self._atomic_write_text(
+                state_path,
+                json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+            )
+        return clean
+
     def _mark_dirty_for_session(self, session_id: str) -> None:
         with self._lock:
             cfg = self._configs.get(session_id)
@@ -6059,13 +6870,18 @@ class RecordController:
         }
         state.update(project_header(project_type))
         state_path = folder / "tm_project_state.json"
-        try:
-            self._atomic_write_text(
-                state_path,
-                json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-            )
-        except Exception:
-            pass
+        with self._state_file_lock:
+            # The sidecar is rewritten from scratch here — carry the saved
+            # filter presets over (read under the same lock /preview/presets
+            # takes, so a preset save can never be lost to this write).
+            state["filter_presets"] = self._filter_presets_load(dataset_root)
+            try:
+                self._atomic_write_text(
+                    state_path,
+                    json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                )
+            except Exception:
+                pass
         archive = _existing_project_archive(dataset_root)
         if archive is None:
             archive = _synthesize_project_archive(folder)
@@ -6745,6 +7561,7 @@ class RecordController:
             self._train_conds.pop(session_id, None)
             self._preview.pop(session_id, None)
             self._preview_locks.pop(session_id, None)
+            self._model_selection.pop(session_id, None)
             for key in list(self._live):
                 if key.startswith(prefix):
                     self._live.pop(key, None)
@@ -6832,7 +7649,115 @@ class RecordController:
     def _atomic_write_text(cls, path: Path, text: str) -> None:
         cls._atomic_write_bytes(path, text.encode("utf-8"))
 
-    def _export_run(self, session_id: str, export_dir: Path, model_name: str, array_name: str, overwrite: bool = False, runtime_config: Optional[Dict[str, Any]] = None) -> Path:
+    def _write_diagnostics_bundle(self, output_dir: Path) -> Path:
+        """Write a timestamped support bundle into ``output_dir``.
+
+        Contents: environment metadata (Python/platform/OS), the SANITIZED
+        global settings (home collapsed to ~), the latest log tail, and a
+        SUMMARY of the active projects (class names/counts/model health) —
+        never the user's photos or model bytes."""
+        import platform
+
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        zip_path = out_dir / f"AIoScout_Diagnostics_{stamp}.zip"
+        meta = {
+            "app": "AIoScout TFLiteTraining",
+            "timestamp": stamp,
+            "python": sys.version,
+            "python_version": platform.python_version(),
+            "platform": sys.platform,
+            "os": platform.platform(),
+            "machine": platform.machine(),
+            "frozen": bool(getattr(sys, "frozen", False)),
+            "appDataDir": str(app_data_dir()),
+        }
+        settings = _sanitize_settings_for_export(_load_global_settings())
+        logs = _logs_tail(lines=400)
+        projects: List[Dict[str, Any]] = []
+        with self._lock:
+            sessions = list(self._configs.items())
+        for session_id, cfg in sessions:
+            try:
+                root = Path(cfg.dataset_root)
+                classes = self._classes_load(root) if root.exists() else []
+                counts = {
+                    str(name): len(_list_class_image_files(root / sanitize_class_name(name)))
+                    for name in classes
+                }
+                info = self._model_health_fields(session_id, root) if root.exists() else {}
+                projects.append({
+                    "session": str(session_id),
+                    "project_type": str(getattr(cfg, "project_type", "") or ""),
+                    "img_size": int(getattr(cfg, "img_size", 0) or 0),
+                    "dataset_dir": str(root),
+                    "classes": list(classes),
+                    "counts": counts,
+                    "model_health": str(info.get("model_health") or ""),
+                    "tflite_size_bytes": int(info.get("tflite_size_bytes") or 0),
+                })
+            except Exception:
+                continue
+        lines = logs.get("lines") or []
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+            zf.writestr("global_settings.json", json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
+            zf.writestr(
+                "projects/summary.json",
+                json.dumps({"projects": projects}, ensure_ascii=False, indent=2) + "\n",
+            )
+            zf.writestr("logs/tail.log", "\n".join(str(x) for x in lines) + ("\n" if lines else ""))
+            if logs.get("path"):
+                zf.writestr("logs/source.txt", str(logs.get("path")) + "\n")
+        return zip_path
+
+    # ── Board-flashing integration hook (POST /export/flash) ────────────────
+    # The /export/flash endpoint has ALREADY staged the complete 7-artifact
+    # export bundle into `export_dir` (the .tflite plus the generated C++
+    # model data, model_settings.{h,cpp}, model_resolver.h and labels.txt)
+    # after enforcing the same MAX_MCU_MODEL_BYTES (7 MB) and C++-identifier
+    # rules as /export/run, with overwrite=True for one-click re-staging.
+    # A firmware-flashing teammate implements the actual toolchain call here
+    # (e.g. copy the bundle into a sketch folder, `arduino-cli compile
+    # --upload` / esptool against `serial_port` @ `serial_baud`).
+    #
+    # Contract: return a JSON-able dict — {"ok": "1", ...} on a successful
+    # flash, {"ok": "0", "code": ..., "error": ...} otherwise.  `project_type`
+    # says which sketch the model belongs to (image -> TFLite/,
+    # ocr -> TFLite_OCR/, sign_ocr -> TFLite_Sign/).
+    #
+    # Until the toolchain is wired this stub reports FLASH_NOT_CONFIGURED
+    # together with the staged directory, so the UI can still show the user
+    # exactly where the export bundle went.
+    def _flash_board_hook(
+        self,
+        export_dir: Path,
+        serial_port: str = "",
+        serial_baud: int = DEFAULT_SERIAL_BAUD,
+        project_type: str = PROJECT_TYPE_IMAGE,
+    ) -> Dict[str, Any]:
+        """Flash a staged export bundle to the board — NOT YET CONFIGURED."""
+        return {
+            "ok": "0",
+            "code": "FLASH_NOT_CONFIGURED",
+            "export_dir": str(export_dir),
+            "error": (
+                f"Model staged in {export_dir} — flash toolchain hook ready for integration."
+            ),
+        }
+
+    def _export_run(self, session_id: str, export_dir: Path, model_name: str, array_name: str, overwrite: bool = False, runtime_config: Optional[Dict[str, Any]] = None, model_id: Optional[str] = None) -> Path:
+        # model_name becomes the file base + include guard and array_name the
+        # C array symbol in the generated Arduino sources, so both must be
+        # strict C++ identifiers.  Enforced here (not only in the HTTP
+        # handler) so every caller gets the same authoritative rule.
+        model_name = str(model_name or "").strip()
+        array_name = str(array_name or "").strip()
+        if not _is_valid_cpp_identifier(model_name):
+            raise InvalidNameError(_cpp_identifier_error("Model name"))
+        if not _is_valid_cpp_identifier(array_name):
+            raise InvalidNameError(_cpp_identifier_error("Array name"))
         with self._lock:
             cfg = self._configs.get(session_id)
         if cfg is None:
@@ -6847,10 +7772,20 @@ class RecordController:
         ood_entropy_max = max(0.0, min(1.0, float(rc.get("ood_entropy_max", 0.85))))
         bg_dark_thresh = int(rc.get("bg_dark_thresh", 0))
         bg_lum_thresh = int(rc.get("bg_lum_thresh", 100))
-        latest = self._train_result_path(cfg.dataset_root)
-        if not latest.exists():
+        # The model exported is the ACTIVE one: an explicit `model_id` (a
+        # /models/list id), else the /models/select choice, else the default
+        # (distinct deployed pin, then latest).  Switching the model in
+        # 04 PREVIEW therefore switches what the device gets built from.
+        explicit_model = str(model_id or "").strip()
+        if explicit_model:
+            active = self._resolve_model_id(cfg, explicit_model)
+            if active is None:
+                raise RuntimeError(f"unknown model id: {explicit_model}")
+        else:
+            active = self._active_model_target(session_id, cfg)
+        if active is None:
             raise RuntimeError("missing trained model")
-        meta = json.loads(latest.read_text(encoding="utf-8"))
+        active_model_id, meta = active
         tflite_path = Path(str(meta.get("tflite_path") or "")).expanduser().resolve()
         labels = list(meta.get("labels") or []) if isinstance(meta, dict) else []
         img_size = int(meta.get("img_size") or 96) if isinstance(meta, dict) else 96
@@ -6873,11 +7808,22 @@ class RecordController:
         channels = 1 if color_mode.strip().lower() in {"l", "gray", "grayscale", "mono"} else 3
         if not tflite_path.exists():
             raise RuntimeError("missing .tflite file")
+        # Hard guard: the ESP32-P4 has 8 MB of Flash and 1 MB is reserved for
+        # firmware code, so a quantized model larger than 7 MB can never be
+        # flashed into the MCU.  Checked BEFORE any export file is written.
+        try:
+            size_bytes = int(tflite_path.stat().st_size)
+        except Exception:
+            size_bytes = 0
+        if size_bytes > MAX_MCU_MODEL_BYTES:
+            raise ModelTooLargeError(size_bytes)
         export_dir.mkdir(parents=True, exist_ok=True)
         test_path = export_dir / ".write_test"
         test_path.write_text("ok", encoding="utf-8")
         test_path.unlink(missing_ok=True)
         source_bytes = tflite_path.read_bytes()
+        if len(source_bytes) > MAX_MCU_MODEL_BYTES:
+            raise ModelTooLargeError(len(source_bytes))
         from trainer import export_tflite_c_sources
 
         base = (model_name or "").strip() or "tm"
@@ -7177,10 +8123,19 @@ class RecordController:
         # model that was just exported to the device.  Without this, every
         # later training run silently advances the Preview model while the
         # device keeps running the exported one — train/export/device drift.
+        # The stamp describes the ACTIVE model that was exported (an explicit
+        # model_id / /models/select pick can be an archived run that has no
+        # tm_train_latest record to copy).
         try:
+            deployed_path = cfg.dataset_root.parent / "deployed.json"
             latest_meta = self._train_result_path(cfg.dataset_root)
-            if latest_meta.exists():
-                shutil.copyfile(latest_meta, cfg.dataset_root.parent / "deployed.json")
+            if active_model_id == "latest" and latest_meta.exists():
+                shutil.copyfile(latest_meta, deployed_path)
+            else:
+                self._atomic_write_text(
+                    deployed_path,
+                    json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+                )
         except Exception:
             pass
         # Fool-proofing: older versions exported model.h / model.cpp as
@@ -7288,6 +8243,17 @@ class RecordController:
         # import tool handed only tm_project_state.json, can still tell what
         # it is holding and whether it predates the complete train_cfg.
         merged_project_state.update(project_header(project_type))
+        # A save payload that carried its own 04 PREVIEW filter presets also
+        # syncs them into the workspace sidecar, so the next GET /project/state
+        # agrees with the archive that was just written.  (Callers that never
+        # send the key — today's shell — keep whatever /preview/presets saved.)
+        if isinstance(project_state, dict) and "filter_presets" in project_state:
+            try:
+                self._filter_presets_store(
+                    dataset_root, merged_project_state.get("filter_presets")
+                )
+            except Exception:
+                pass
         # The snapshot inside train_cfg is reconciled the same way, so the
         # archive cannot disagree with itself: whatever the session was when
         # it saved is what a later open must report, regardless of what the
@@ -7440,6 +8406,111 @@ class RecordController:
             raise
         tmp_path.replace(save_path)
         return save_path
+
+    def _project_save_as(
+        self,
+        session_id: str,
+        folder_name: str,
+        parent: Path,
+        project_state: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Save the active project as a NEW self-contained project folder.
+
+        Copies the dataset images, the runs/models, the preprocess configs
+        (tm_classes.json), the plate whitelist + filter presets
+        (tm_project_state.json) and the processed cache into
+        ``<parent>/<folder_name>/``, writes ``<folder_name>.tmproj`` from the
+        live session, and binds a fresh session to the copy.  The source
+        project is untouched.
+        """
+        with self._lock:
+            cfg = self._configs.get(session_id)
+        if cfg is None:
+            raise RuntimeError("missing config")
+        if not _is_valid_cpp_identifier(folder_name):
+            return {
+                "ok": "0",
+                "code": "INVALID_NAME",
+                "error": _cpp_identifier_error("Project name"),
+                "status": 400,
+            }
+        parent = Path(parent).resolve()
+        folder = (parent / folder_name).resolve()
+        if folder.exists() or folder.is_symlink():
+            return _project_exists_error()
+        # Stage beside the target, then swap in atomically (same pattern as
+        # _create_project): a failed copy leaves no half-written folder.
+        staging = (parent / f"import.tmp-{os.getpid()}-{int(time.time())}-{uuid.uuid4().hex[:6]}").resolve()
+        source_root = Path(cfg.dataset_root)
+        source_ws = source_root.parent
+        try:
+            staging.mkdir(parents=True, exist_ok=False)
+            (staging / "exports").mkdir()
+            (staging / "backup").mkdir()
+            if source_root.is_dir():
+                shutil.copytree(source_root, staging / "dataset", symlinks=True, ignore_dangling_symlinks=True)
+            else:
+                (staging / "dataset").mkdir()
+            for name in ("tm_classes.json", "tm_project_state.json", "tm_train_latest.json", "deployed.json"):
+                src = source_ws / name
+                if src.is_file():
+                    shutil.copy2(src, staging / name)
+            for name in ("runs", ".tm_processed_cache"):
+                src = source_ws / name
+                if src.is_dir():
+                    shutil.copytree(src, staging / name, symlinks=True, ignore_dangling_symlinks=True)
+        except Exception as e:
+            _fs_safe_rmtree(staging)
+            return {"ok": "0", "error": f"Unable to copy project: {e}", "status": 400}
+        try:
+            self._project_save(
+                session_id=session_id,
+                save_path=staging / f"{folder_name}.tmproj",
+                project_state=project_state,
+            )
+        except Exception as e:
+            _fs_safe_rmtree(staging)
+            return {"ok": "0", "error": f"Unable to write project archive: {e}", "status": 400}
+        try:
+            if folder.exists() or folder.is_symlink():
+                _fs_safe_rmtree(staging)
+                return _project_exists_error()
+            os.replace(staging, folder)
+        except Exception as e:
+            _fs_safe_rmtree(staging)
+            return {"ok": "0", "error": f"Unable to finalize project folder: {e}", "status": 400}
+        archive = folder / f"{folder_name}.tmproj"
+        new_session = uuid.uuid4().hex
+        try:
+            new_cfg = replace(cfg, dataset_root=folder / "dataset")
+        except Exception:
+            new_cfg = SessionConfig(
+                dataset_root=folder / "dataset",
+                serial_port="",
+                serial_baud=int(DEFAULT_SERIAL_BAUD),
+                serial_sync="AA 55 AA",
+                serial_frame_side=96,
+                serial_channels=1,
+                webcam_index=0,
+                fps=8.0,
+                crop_box=None,
+                img_size=int(getattr(cfg, "img_size", 96) or 96),
+                project_type=str(getattr(cfg, "project_type", PROJECT_TYPE_IMAGE) or PROJECT_TYPE_IMAGE),
+            )
+        self.set_config(new_session, new_cfg)
+        _recent_mru_touch(archive, folder=folder)
+        project = _recent_project_entry(archive)
+        try:
+            state = self._runtime_state_payload(new_session)
+        except Exception:
+            state = {}
+        return {
+            "ok": "1",
+            "session": new_session,
+            "project": project,
+            "path": str(archive),
+            "state": state,
+        }
 
     def _backup_dir(self, dataset_root: Path) -> Path:
         return Path(dataset_root).parent / "backup"
@@ -7711,6 +8782,9 @@ class RecordController:
             cfg = self._configs.get(session_id)
             self._train.pop(session_id, None)
             self._preview.pop(session_id, None)
+            # The opened project brings its own models; a selection made in
+            # the previous project must not leak into it.
+            self._model_selection.pop(session_id, None)
         if cfg is None:
             raise RuntimeError("missing config")
         if open_path.suffix.lower() != ".tmproj":
@@ -7798,7 +8872,10 @@ class RecordController:
                     self.update_config(session_id, img_size=implied)
                     resolved_size = implied
 
-            self._project_reset(session_id=session_id)
+            # The opened archive REPLACES the workspace entirely: reset to a
+            # clean state (keep_identity=False — the previous project's class
+            # list / plate whitelist must not survive into the archive's).
+            self._project_reset(session_id=session_id, keep_identity=False)
 
             # Build the restored dataset in a transactional sibling and swap
             # it in with os.replace: a failure can never leave a half-restored
@@ -7903,6 +8980,14 @@ class RecordController:
                     project_state = None
             if project_state is None:
                 project_state = {}
+            # 04 PREVIEW filter presets travel with the archive: restore them
+            # into the workspace sidecar that /preview/presets writes and
+            # GET /project/state reads (a legacy archive without the key
+            # restores [] and clears any stale presets from the workspace).
+            try:
+                self._filter_presets_store(dataset_root, project_state.get("filter_presets"))
+            except Exception:
+                pass
             state_sample = normalize_sample_preprocess_map(project_state.get("sample_preprocess"))
             state_class = normalize_class_preprocess_map(project_state.get("class_preprocess"))
             if state_sample or state_class:
@@ -8124,7 +9209,7 @@ class RecordController:
                 SessionConfig(
                     dataset_root=dataset_root,
                     serial_port="",
-                    serial_baud=115200,
+                    serial_baud=int(DEFAULT_SERIAL_BAUD),
                     serial_sync="AA 55 AA",
                     serial_frame_side=96,
                     serial_channels=3 if project_type == PROJECT_TYPE_IMAGE else 1,
@@ -8263,6 +9348,13 @@ class RecordController:
                 class_preprocess=merged_cp,
                 sample_preprocess=merged_pp,
             )
+        # 04 PREVIEW filter presets: a folder with no sidecar presets of its
+        # own adopts the archive's (the folder's own copy always wins).
+        try:
+            if not self._filter_presets_load(dataset_root) and state.get("filter_presets"):
+                self._filter_presets_store(dataset_root, state.get("filter_presets"))
+        except Exception:
+            pass
         # Reading order / sign target live in the run's train_config.json.
         # A folder copied without a runs/ directory still needs them.
         run_cfg = dataset_root.parent / "runs" / "latest" / "train_config.json"
@@ -8307,7 +9399,7 @@ class RecordController:
                 return False
         return True
 
-    def _project_reset(self, session_id: str) -> Dict[str, Any]:
+    def _project_reset(self, session_id: str, *, keep_identity: bool = True) -> Dict[str, Any]:
         with self._lock:
             cfg = self._configs.get(session_id)
         if cfg is None:
@@ -8321,11 +9413,23 @@ class RecordController:
             self._preview.pop(session_id, None)
             self._preview_locks.pop(session_id, None)
             self._train.pop(session_id, None)
+            self._model_selection.pop(session_id, None)
             self._live.pop(f"{session_id}:webcam", None)
             self._live.pop(f"{session_id}:device", None)
         dataset_root = cfg.dataset_root
         workspace_root = dataset_root.parent
-        classes_meta = self._classes_meta_path(dataset_root)
+        # With keep_identity=True (the user-facing "Reset project") the
+        # project's IDENTITY survives: the class list (tm_classes.json — it
+        # also carries the per-class preprocess configs) and the sign plate
+        # whitelist (train_cfg); only the SAMPLE FILES and the trained
+        # artefacts (runs, latest meta, deployed pin) are cleared.
+        # keep_identity=False is the internal wipe that _project_open uses
+        # before importing an archive (the archive replaces everything).
+        classes = self._classes_load(dataset_root) if keep_identity else []
+        try:
+            kept_train_cfg = (self._project_train_cfg(dataset_root) or {}) if keep_identity else {}
+        except Exception:
+            kept_train_cfg = {}
         processed_cache_dir = self._processed_cache_dir(dataset_root)
         latest = self._train_result_path(dataset_root)
         deployed = workspace_root / "deployed.json"
@@ -8345,8 +9449,6 @@ class RecordController:
         # freeze the preview on the old model.
         if deployed.exists():
             deployed.unlink(missing_ok=True)
-        if classes_meta.exists():
-            classes_meta.unlink(missing_ok=True)
         if processed_cache_dir.exists():
             shutil.rmtree(processed_cache_dir, ignore_errors=True)
         runs_dir = workspace_root / "runs"
@@ -8355,8 +9457,54 @@ class RecordController:
                 _fs_safe_rmtree(runs_dir)
             except Exception:
                 pass
-        self._classes_save(dataset_root, [])
-        return self._project_state_payload(dataset_root)
+        try:
+            # A reset project starts clean: the saved Preview filter presets
+            # belonged to the wiped project too.
+            self._filter_presets_store(dataset_root, [])
+        except Exception:
+            pass
+        if not keep_identity:
+            try:
+                # Full wipe (archive import): drop the previous project's
+                # classes + preprocess maps entirely, exactly as before.
+                self._classes_meta_path(dataset_root).unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                self._classes_save(dataset_root, [])
+            except Exception:
+                pass
+            try:
+                return self._runtime_state_payload(session_id, dataset_root)
+            except Exception:
+                return self._project_state_payload(dataset_root)
+        # Recreate the (now empty) class folders and keep the class list.
+        try:
+            dataset_root.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        for name in classes:
+            try:
+                (dataset_root / sanitize_class_name(name)).mkdir(parents=True, exist_ok=True)
+            except Exception:
+                continue
+        try:
+            # Per-sample overrides are keyed by filename and the samples are
+            # gone; per-class settings (class_preprocess) stay.
+            self._classes_save(dataset_root, classes, sample_preprocess={})
+        except Exception:
+            pass
+        # The runs/ tree (and with it runs/latest/train_config.json) was just
+        # wiped — put the plate whitelist / target back.
+        if kept_train_cfg:
+            try:
+                self._save_train_cfg(session_id, kept_train_cfg)
+            except Exception:
+                pass
+        try:
+            return self._runtime_state_payload(session_id, dataset_root)
+        except Exception:
+            return self._project_state_payload(dataset_root)
 
     def _project_train_cfg(
         self, dataset_root: Path, project_state: Optional[Dict[str, Any]] = None
@@ -8760,6 +9908,26 @@ class RecordController:
                 payload.update(self._train_recommend(session_id=session_id, cfg={}))
             except Exception:
                 pass
+        # Canonical 04 PREVIEW health fields (the same helper /train/status
+        # uses): latest trained model vs the 7 MB MCU Flash budget, the
+        # dirty-since-train flag and any training error.
+        try:
+            payload.update(self._model_health_fields(
+                session_id,
+                root if (dataset_root is not None or cfg is not None) else None,
+            ))
+        except Exception:
+            pass
+        # Saved 04 PREVIEW filter presets (always present; [] for projects
+        # that have never saved any — legacy projects hydrate cleanly).
+        try:
+            payload["filter_presets"] = (
+                self._filter_presets_load(root)
+                if (dataset_root is not None or cfg is not None)
+                else []
+            )
+        except Exception:
+            payload["filter_presets"] = []
         return payload
 
     def _processed_preview_item_payload(self, path: Path) -> Dict[str, str]:
@@ -8859,8 +10027,16 @@ class RecordController:
             cp_png = _to_png_bytes(Image.fromarray(cp_arr, mode="L"))
         else:
             cp_png = png_bytes
+        # Processed preview for the UI (02 EDIT / processed_previews):
+        # at the default Dark/Lum (0/100) the G-mask is an OOD statistic, not
+        # a display filter — show the TRUE 256-level contrast-stretched crop
+        # the CNN trains on (png_bytes) instead of the binarized white mask.
+        # The threshold mask appears only once the user actively moves the
+        # Dark/Lum sliders (bg_dark_thresh > 0 or bg_lum_thresh != 100).
+        thresholds_tuned = (int(bg_dark_thresh) > 0) or (int(bg_lum_thresh) != 100)
+        shown_png = mp_png if thresholds_tuned else png_bytes
         if return_crop:
-            return {"png": png_bytes, "crop": list(crop_norm), "processed_png": mp_png, "crop_png": cp_png}
+            return {"png": png_bytes, "crop": list(crop_norm), "processed_png": shown_png, "crop_png": cp_png}
         return png_bytes
 
     def _preprocess_image_png_ocr(
@@ -9416,19 +10592,167 @@ class RecordController:
         # The Edit modal's Processed Preview must be the EXACT canonical
         # 28x28 glyph the model trains on (corner specks already stripped),
         # not a larger pre-centring crop.  Image projects keep their
-        # established processed view.
-        processed_bytes = (
-            result.get("display_png") or result["png"]
-            if is_glyph_project(str(cfg.project_type))
-            else result.get("processed_png", result["png"])
-        )
-        return {
+        # established processed view.  Shared with GET /sample_processed so
+        # the gallery thumbnails are byte-identical to this preview.
+        processed_bytes = self._processed_preview_bytes(result, str(cfg.project_type))
+        payload: Dict[str, Any] = {
             "image_b64": base64.b64encode(result["png"]).decode("ascii"),
             "crop": result.get("crop"),
             "auto_roi": result.get("auto_roi"),
             "sign_pct": float(result.get("sign_pct") or 0.0),
             "processed_image_b64": base64.b64encode(processed_bytes).decode("ascii"),
         }
+        # The natural 256-level crop (crop_preview, no threshold / no stretch):
+        # the 02 EDIT worktable shows this while the Dark/Lum sliders sit at
+        # their 0/100 defaults and switches to the binarized mask above.
+        if result.get("crop_png"):
+            payload["crop_image_b64"] = base64.b64encode(result["crop_png"]).decode("ascii")
+        return payload
+
+    @staticmethod
+    def _processed_preview_bytes(result: Dict[str, Any], project_type: str) -> bytes:
+        """The 02 EDIT 'Processed' PNG for one preprocess result.
+
+        Shared by POST /preprocess/preview and GET /sample_processed so both
+        render byte-identical pixels:
+          glyph projects -> the canonical 28x28 black-ink-on-white glyph
+                            (display_png, falling back to the model glyph)
+          image projects -> processed_png: the true 256-level contrast-stretched
+                            ROI crop at the default 0/100 thresholds, the
+                            threshold mask only when Dark/Lum are moved.
+        """
+        if is_glyph_project(str(project_type)):
+            return result.get("display_png") or result["png"]
+        return result.get("processed_png", result["png"])
+
+    def _processed_cache_reuse(
+        self,
+        dataset_root: Path,
+        class_name: str,
+        src: Path,
+        class_cfg: Any,
+        sample_cfg: Any,
+        *,
+        out_size: int,
+        project_type: str,
+        global_mode: str,
+    ) -> Optional[bytes]:
+        """The .tm_processed_cache PNG — only when its manifest says it was
+        built from the CURRENT inputs.
+
+        The cache entry is the MODEL input (png_bytes).  For an image project
+        at the default 0/100 thresholds that IS the processed preview, so a
+        matching entry can be served straight from disk (40+ gallery
+        thumbnails then load in milliseconds, no re-decode).  Anything that
+        disagrees forces a recompute: source mtime/size, the class config
+        (or the global-mode fallback), the per-sample override, out size,
+        project type, and fast_mode=False (the mode /preprocess/preview runs —
+        a save/bind rebuild uses the fast center crop instead).
+        """
+        try:
+            cache_root = self._processed_cache_dir(dataset_root)
+            safe_class = sanitize_class_name(class_name)
+            cache_name = f"{Path(src).stem}.png"
+            cache_path = cache_root / safe_class / cache_name
+            if not cache_path.is_file():
+                return None
+            manifest = _read_json_dict(cache_root / ".manifest.json")
+            if not isinstance(manifest, dict):
+                return None
+            entry = manifest.get(f"{safe_class}/{cache_name}")
+            if not isinstance(entry, dict):
+                return None
+            stat = src.stat()
+            if int(entry.get("mtime_ns") or -1) != int(stat.st_mtime_ns):
+                return None
+            if int(entry.get("size") if entry.get("size") is not None else -2) != int(stat.st_size):
+                return None
+            config = dict(class_cfg) if isinstance(class_cfg, dict) else {"mode": str(global_mode)}
+            try:
+                signature = json.dumps(
+                    {
+                        "class": config,
+                        "sample": sample_cfg,
+                        "out_size": int(out_size),
+                        "fast_mode": False,
+                        "project_type": str(project_type),
+                    },
+                    sort_keys=True,
+                    default=str,
+                )
+            except Exception:
+                return None
+            if str(entry.get("sig") or "") != signature:
+                return None
+            return cache_path.read_bytes()
+        except Exception:
+            return None
+
+    def _sample_processed_png(
+        self,
+        dataset_root: Path,
+        class_name: str,
+        filename: str,
+        *,
+        project_type: str,
+        out_size: int,
+    ) -> bytes:
+        """The 02 EDIT 'Processed' PNG for one sample (GET /sample_processed).
+
+        Runs the SAME authoritative pipeline as POST /preprocess/preview,
+        fed from the PERSISTED configs: class_preprocess[class], the sample's
+        sample_preprocess override, and the project's sign_sequences /
+        reading_order.  For an image project at the default 0/100 thresholds
+        the result equals the model input, so a matching .tm_processed_cache
+        entry is served directly (see _processed_cache_reuse)."""
+        root = Path(dataset_root)
+        class_dir = root / sanitize_class_name(class_name)
+        src = (class_dir / Path(filename).name).resolve()
+        if src.parent != class_dir.resolve() or not src.exists() or not src.is_file():
+            raise FileNotFoundError(filename)
+        class_preprocess = self._class_preprocess_load(root)
+        sample_preprocess = self._sample_preprocess_load(root)
+        class_cfg = class_preprocess.get(class_name) if isinstance(class_preprocess, dict) else None
+        sample_cfg = self._sample_preprocess_lookup(sample_preprocess, class_name, src.name)
+        try:
+            train_cfg = self._project_train_cfg(root) or {}
+        except Exception:
+            train_cfg = {}
+        sign_sequences = train_cfg.get("sign_sequences")
+        if not sign_sequences and train_cfg.get("sign_sequence"):
+            sign_sequences = train_cfg.get("sign_sequence")
+        reading_order = str(train_cfg.get("reading_order") or "ltr")
+        global_mode = str(train_cfg.get("preprocess_mode") or PREPROCESS_MODE_AUTO_BY_LABEL)
+        if not is_glyph_project(str(project_type)):
+            eff_cfg = normalize_class_preprocess(sample_cfg if sample_cfg is not None else class_cfg)
+            eff_dark = int(eff_cfg.get("bg_dark_thresh", 0) or 0)
+            eff_lum = int(eff_cfg.get("bg_lum_thresh", 100) or 100)
+            if eff_dark == 0 and eff_lum == 100:
+                cached = self._processed_cache_reuse(
+                    root,
+                    class_name,
+                    src,
+                    class_cfg,
+                    sample_cfg,
+                    out_size=int(out_size),
+                    project_type=str(project_type),
+                    global_mode=global_mode,
+                )
+                if cached is not None:
+                    return cached
+        result = self._preprocess_image_png(
+            src.read_bytes(),
+            label_name=class_name,
+            class_config=class_cfg,
+            sample_config=sample_cfg,
+            return_crop=True,
+            out_size=int(out_size),
+            project_type=str(project_type),
+            dataset_root=root,
+            sign_sequences=sign_sequences,
+            reading_order=reading_order,
+        )
+        return self._processed_preview_bytes(result, str(project_type))
 
     def _project_state_payload(self, dataset_root: Path, project_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         classes = self._classes_load(dataset_root)
@@ -9503,6 +10827,19 @@ class RecordController:
         project_format = project_state.get("project_format") if isinstance(project_state, dict) else None
         if isinstance(project_format, dict):
             payload["project_format"] = dict(project_format)
+        # Saved 04 PREVIEW filter presets.  A caller-supplied project_state
+        # (an archive's tm_project_state.json, or a newer SPA's save payload)
+        # wins; otherwise the workspace sidecar /preview/presets writes.
+        # Always present, default [] — legacy archives hydrate cleanly.
+        raw_presets = None
+        if isinstance(project_state, dict) and "filter_presets" in project_state:
+            raw_presets = project_state.get("filter_presets")
+        if raw_presets is None:
+            try:
+                raw_presets = self._filter_presets_load(dataset_root)
+            except Exception:
+                raw_presets = []
+        payload["filter_presets"] = _sanitize_filter_presets(raw_presets)
         return payload
 
     def _preview_model_lock(self, session_id: str) -> threading.Lock:
@@ -9525,68 +10862,399 @@ class RecordController:
             cfg = self._configs.get(session_id)
         return str(getattr(cfg, "project_type", "") or "").strip().lower() == PROJECT_TYPE_SIGN_OCR
 
-    def _preview_load_model(self, session_id: str) -> Dict[str, Any]:
+    # ── Trained-model registry: latest / deployed / archived runs ───────────
+    # 04 PREVIEW can switch between the models a project has trained.  Model
+    # ids: "latest" (tm_train_latest.json — or runs/latest/model.tflite when
+    # the record is missing, as after an archive restore), "deployed"
+    # (deployed.json, the last model exported to the device), or a timestamped
+    # run folder name under runs/.  The session's choice lives in
+    # self._model_selection; with none set the default is a DISTINCT deployed
+    # pin, else latest (the pre-select behaviour: preview follows the last
+    # export until the next training drops the pin).
+    def _run_dir_meta(self, run_dir: Path) -> Optional[Dict[str, Any]]:
+        """A model meta dict for a run folder (timestamped run or runs/latest).
+
+        Newer runs carry tm_train_meta.json — the same record written to
+        tm_train_latest.json at training time; older runs fall back to the
+        run's own train_config.json + labels.json.  Returns None when the
+        folder holds no .tflite."""
+        try:
+            run_dir = Path(run_dir)
+        except Exception:
+            return None
+        if not run_dir.is_dir():
+            return None
+        tflite = run_dir / "model.tflite"
+        if not tflite.is_file():
+            try:
+                candidates = sorted(p for p in run_dir.glob("*.tflite") if p.is_file())
+            except Exception:
+                candidates = []
+            if not candidates:
+                return None
+            tflite = candidates[0]
+        meta: Dict[str, Any] = {}
+        for name in ("tm_train_meta.json", "train_config.json"):
+            loaded = _read_json_dict(run_dir / name)
+            if isinstance(loaded, dict):
+                for key, value in loaded.items():
+                    meta.setdefault(str(key), value)
+        labels = meta.get("labels")
+        if not (isinstance(labels, list) and all(isinstance(x, str) for x in labels)):
+            labels = []
+            loaded = _read_json_dict(run_dir / "labels.json")
+            if isinstance(loaded, dict) and isinstance(loaded.get("labels"), list):
+                labels = [str(x) for x in loaded["labels"]]
+            if not labels:
+                try:
+                    text = (run_dir / "labels.txt").read_text(encoding="utf-8")
+                    labels = [line for line in text.splitlines() if line.strip()]
+                except Exception:
+                    labels = []
+            meta["labels"] = labels
+        try:
+            meta["tflite_size_bytes"] = int(tflite.stat().st_size)
+        except Exception:
+            pass
+        meta["run_dir"] = str(run_dir)
+        meta["tflite_path"] = str(tflite)
+        return meta
+
+    def _latest_model_meta(self, dataset_root: Path) -> Optional[Dict[str, Any]]:
+        """Meta of the latest trained model, or None when its .tflite is gone.
+
+        tm_train_latest.json first; when the record is missing or points at
+        a deleted .tflite, runs/latest/model.tflite is tried (the run folder
+        an archive restore materializes)."""
+        root = Path(dataset_root)
+        meta = _read_json_dict(self._train_result_path(root))
+        if isinstance(meta, dict):
+            tflite = _meta_tflite_path(meta)
+            if tflite is not None and tflite.is_file():
+                return meta
+        return self._run_dir_meta(root.parent / "runs" / "latest")
+
+    def _deployed_model_meta(self, cfg: SessionConfig) -> Optional[Dict[str, Any]]:
+        """Meta of the last exported model (deployed.json) when still valid."""
+        deployed = Path(cfg.dataset_root).parent / "deployed.json"
+        meta = _read_json_dict(deployed)
+        if not isinstance(meta, dict):
+            return None
+        tflite = _meta_tflite_path(meta)
+        if tflite is None or not tflite.is_file():
+            return None
+        return meta
+
+    def _run_folder_meta(self, cfg: SessionConfig, run_id: str) -> Optional[Dict[str, Any]]:
+        """Meta of the archived run folder runs/<run_id> (validated id)."""
+        rid = str(run_id or "").strip()
+        if (
+            not rid
+            or rid in {".", "..", "latest"}
+            or "/" in rid
+            or "\\" in rid
+            or Path(rid).name != rid
+        ):
+            return None
+        return self._run_dir_meta(Path(cfg.dataset_root).parent / "runs" / rid)
+
+    def _resolve_model_id(
+        self, cfg: SessionConfig, model_id: str
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """Resolve one model id to (id, meta); None when unknown or dead."""
+        mid = str(model_id or "").strip()
+        if mid == "latest":
+            meta = self._latest_model_meta(cfg.dataset_root)
+            return ("latest", meta) if isinstance(meta, dict) else None
+        if mid == "deployed":
+            meta = self._deployed_model_meta(cfg)
+            return ("deployed", meta) if isinstance(meta, dict) else None
+        meta = self._run_folder_meta(cfg, mid)
+        return (mid, meta) if isinstance(meta, dict) else None
+
+    def _active_model_target(
+        self, session_id: str, cfg: Optional[SessionConfig] = None
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """(model_id, meta) that PREVIEW runs and the export writes.
+
+        The /models/select choice wins while it still resolves; otherwise a
+        deployed pin pointing at a DIFFERENT .tflite than latest (an exported
+        older model) wins, then latest.  A deployed pin that is a copy of
+        the latest meta is the same model and is reported as 'latest', so
+        the model list's `active` flag names a listed entry."""
+        if cfg is None:
+            with self._lock:
+                cfg = self._configs.get(session_id)
+        if cfg is None:
+            return None
+        with self._lock:
+            selected = str(self._model_selection.get(session_id) or "").strip()
+        if selected:
+            target = self._resolve_model_id(cfg, selected)
+            if target is not None:
+                return target
+        deployed = self._resolve_model_id(cfg, "deployed")
+        latest = self._resolve_model_id(cfg, "latest")
+        if deployed is not None and latest is not None:
+            if _model_identity(deployed[1]) == _model_identity(latest[1]):
+                return latest
+            return deployed
+        return deployed if deployed is not None else latest
+
+    def _model_health_fields(
+        self, session_id: str, dataset_root: Optional[Path] = None
+    ) -> Dict[str, Any]:
+        """Canonical model health for /train/status and /project/state.
+
+        Describes the project's latest trained model: 'untrained' when no
+        .tflite exists, 'red' on a training error or a .tflite larger than
+        the ESP32-P4 7 MB Flash budget, 'yellow' when the dataset changed
+        since the last training, 'green' otherwise."""
+        with self._lock:
+            cfg = self._configs.get(session_id) if session_id else None
+            cur = self._train.get(session_id) if session_id else None
+        error = str((cur or {}).get("error") or "")
+        root: Optional[Path] = None
+        if dataset_root is not None:
+            root = Path(dataset_root)
+        elif cfg is not None:
+            root = Path(cfg.dataset_root)
+        meta: Optional[Dict[str, Any]] = None
+        dirty = False
+        if root is not None:
+            try:
+                dirty = self._dataset_dirty_since_train(root)
+            except Exception:
+                dirty = False
+            meta = self._latest_model_meta(root)
+        trained = isinstance(meta, dict)
+        size = 0
+        if trained:
+            size = int(meta.get("tflite_size_bytes") or 0)
+            tflite = _meta_tflite_path(meta)
+            if tflite is not None:
+                try:
+                    size = int(tflite.stat().st_size)
+                except Exception:
+                    pass
+        health, reason = _model_health_status(
+            trained=trained,
+            tflite_size_bytes=size,
+            dataset_dirty=dirty,
+            error=error,
+        )
+        return {
+            "tflite_size_bytes": int(size),
+            "max_model_bytes": int(MAX_MCU_MODEL_BYTES),
+            "model_too_large": bool(size > MAX_MCU_MODEL_BYTES),
+            "model_health": health,
+            "health_reason": reason,
+        }
+
+    def _model_list_entry(
+        self,
+        model_id: str,
+        label: str,
+        meta: Dict[str, Any],
+        *,
+        is_latest: bool,
+        dirty: bool,
+        train_error: str,
+    ) -> Dict[str, Any]:
+        """One /models/list row: size, accuracy, age, staleness, health."""
+        tflite = _meta_tflite_path(meta)
+        size = 0
+        if tflite is not None:
+            try:
+                size = int(tflite.stat().st_size)
+            except Exception:
+                size = 0
+        if size <= 0:
+            size = int(meta.get("tflite_size_bytes") or 0)
+        val_accuracy: Optional[float] = None
+        metrics = meta.get("metrics") if isinstance(meta.get("metrics"), dict) else {}
+        try:
+            raw_acc = metrics.get("val_accuracy")
+            if raw_acc is not None and str(raw_acc).strip() != "":
+                val_accuracy = float(raw_acc)
+        except Exception:
+            val_accuracy = None
+        created_at = 0
+        try:
+            raw_created = meta.get("created_at")
+            if raw_created not in (None, ""):
+                created_at = int(float(raw_created))
+        except Exception:
+            created_at = 0
+        if created_at <= 0 and tflite is not None:
+            try:
+                created_at = int(tflite.stat().st_mtime)
+            except Exception:
+                created_at = 0
+        # Stale = the dataset changed since it was trained, or it is an older
+        # model superseded by a newer training run.
+        is_stale = bool(dirty or not is_latest)
+        health, reason = _model_health_status(
+            trained=True,
+            tflite_size_bytes=size,
+            dataset_dirty=is_stale,
+            error=(train_error if is_latest else ""),
+            stale_reason=(
+                "" if is_latest else "Superseded by a newer training run."
+            ),
+        )
+        return {
+            "id": str(model_id),
+            "label": str(label),
+            "tflite_size_bytes": int(size),
+            "max_model_bytes": int(MAX_MCU_MODEL_BYTES),
+            "model_too_large": bool(size > MAX_MCU_MODEL_BYTES),
+            "val_accuracy": val_accuracy,
+            "created_at": int(created_at),
+            "is_stale": bool(is_stale),
+            "health": health,
+            "health_reason": reason,
+            "active": False,
+        }
+
+    def _models_list_payload(self, session_id: str) -> Dict[str, Any]:
+        """Every trained model this project can run in 04 PREVIEW.
+
+        Entries: 'latest' (tm_train_latest.json / runs/latest), 'deployed'
+        (deployed.json — only when it points at a .tflite DISTINCT from
+        latest), and retained timestamped run folders under runs/.  One
+        .tflite file is listed once (identity = its path)."""
         with self._lock:
             cfg = self._configs.get(session_id)
         if cfg is None:
             raise RuntimeError("missing config")
+        dataset_root = Path(cfg.dataset_root)
+        workspace_root = dataset_root.parent
+        dirty = self._dataset_dirty_since_train(dataset_root)
+        with self._lock:
+            cur = self._train.get(session_id) or {}
+        train_error = str(cur.get("error") or "")
+
+        entries: List[Dict[str, Any]] = []
+        identities: List[str] = []
+        listed: set = set()
+
+        def add(model_id: str, label: str, meta: Dict[str, Any], *, is_latest: bool) -> None:
+            ident = _model_identity(meta)
+            if ident and ident in listed:
+                return
+            listed.add(ident)
+            identities.append(ident)
+            entries.append(
+                self._model_list_entry(
+                    model_id, label, meta,
+                    is_latest=is_latest, dirty=dirty, train_error=train_error,
+                )
+            )
+
+        latest = self._resolve_model_id(cfg, "latest")
+        if latest is not None:
+            add("latest", "Latest", latest[1], is_latest=True)
+        deployed = self._resolve_model_id(cfg, "deployed")
+        if deployed is not None:
+            add("deployed", "Deployed", deployed[1], is_latest=False)
+        runs_dir = workspace_root / "runs"
+        run_dirs: List[Path] = []
+        try:
+            if runs_dir.is_dir():
+                run_dirs = [
+                    p for p in runs_dir.iterdir()
+                    if p.is_dir() and p.name != "latest" and not p.name.startswith(".")
+                ]
+        except Exception:
+            run_dirs = []
+
+        def _dir_mtime(path: Path) -> float:
+            try:
+                return float(path.stat().st_mtime)
+            except Exception:
+                return 0.0
+
+        run_dirs.sort(key=_dir_mtime, reverse=True)
+        for run_dir in run_dirs:
+            meta = self._run_dir_meta(run_dir)
+            if meta is None:
+                continue
+            add(run_dir.name, run_dir.name, meta, is_latest=False)
+
+        active = self._active_model_target(session_id, cfg)
+        active_id = active[0] if active is not None else ""
+        active_ident = _model_identity(active[1]) if active is not None else ""
+        active_entry_id = ""
+        for entry, ident in zip(entries, identities):
+            entry["active"] = bool(active_ident and ident == active_ident)
+            if entry["active"]:
+                active_entry_id = str(entry["id"])
+
+        header = self._model_health_fields(session_id, dataset_root)
+        return {
+            "models": entries,
+            "active_model_id": active_entry_id or active_id,
+            "tflite_size_bytes": int(header.get("tflite_size_bytes") or 0),
+            "max_model_bytes": int(header.get("max_model_bytes") or MAX_MCU_MODEL_BYTES),
+            "model_too_large": bool(header.get("model_too_large")),
+            "model_health": str(header.get("model_health") or "untrained"),
+            "health_reason": str(header.get("health_reason") or ""),
+        }
+
+    def _preview_load_model(self, session_id: str) -> Dict[str, Any]:
+        with self._lock:
+            cfg = self._configs.get(session_id)
+            selected = str(self._model_selection.get(session_id) or "").strip()
+        if cfg is None:
+            raise RuntimeError("missing config")
         latest = self._train_result_path(cfg.dataset_root)
-        # Preview prefers the DEPLOYED model (the one exported to the
-        # device) when a deployed.json stamp exists — but ONLY while the
-        # stamp is valid.  A dangling pin (exported run wiped by project
-        # reset/open) or an unreadable meta used to hard-fail every
-        # /preview/predict and freeze the preview on the old model, so any
-        # invalid pin falls back to the latest training.
+        # Preview uses the model /models/select picked — otherwise the
+        # DEPLOYED model when a deployed.json pin is valid AND points at a
+        # different .tflite than latest — otherwise latest.  A dangling pin
+        # (exported run wiped by project reset/open) falls back to latest;
+        # _active_model_target owns that rule.
         deployed = cfg.dataset_root.parent / "deployed.json"
         # FAST PATH: at 12.5 fps the old code re-read deployed.json,
         # re-parsed the run meta and stat()ed the .tflite on EVERY preview
         # frame just to discover the cached interpreter was still valid.
-        # Two stats are enough to know nothing changed; the expensive
-        # lookup below then runs only after a retrain/export/reset.
+        # Two stats plus the selection id are enough to know nothing
+        # changed; the expensive lookup below then runs only after a
+        # retrain/export/reset/select.
         try:
             stamp = (
                 float(deployed.stat().st_mtime) if deployed.exists() else 0.0,
                 float(latest.stat().st_mtime) if latest.exists() else 0.0,
+                selected,
             )
         except Exception:
-            stamp = (0.0, 0.0)
+            stamp = (0.0, 0.0, selected)
         with self._lock:
             fast = self._preview.get(session_id)
         if fast is not None and fast.get("stamp") == stamp and fast.get("interpreter") is not None:
             return fast
-        src = None
-        meta: Dict[str, Any] = {}
-        if deployed.exists():
-            try:
-                dmeta = json.loads(deployed.read_text(encoding="utf-8"))
-                dpath = Path(str((dmeta or {}).get("tflite_path") or "")).expanduser()
-                if dpath.exists():
-                    src = deployed
-                    meta = dmeta if isinstance(dmeta, dict) else {}
-            except Exception:
-                src = None
-        if src is None:
-            src = latest
-            if src.exists():
-                try:
-                    meta = json.loads(src.read_text(encoding="utf-8"))
-                except Exception:
-                    raise RuntimeError("trained model meta is unreadable — retrain or re-export")
-        if not src.exists():
+        target = self._active_model_target(session_id, cfg)
+        if target is None:
             raise RuntimeError("missing trained model")
-        if not meta:
+        model_source, meta = target
+        if not isinstance(meta, dict) or not meta:
             raise RuntimeError("missing trained model meta — retrain or re-export")
         tflite_path = Path(str(meta.get("tflite_path") or "")).expanduser()
         if not tflite_path.exists():
             raise RuntimeError("missing .tflite file — retrain or re-export")
-        model_source = "deployed" if src == deployed else "latest"
         labels = meta.get("labels") if isinstance(meta, dict) else None
         if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
             labels = []
         mtime = float(tflite_path.stat().st_mtime)
         with self._lock:
             cur = self._preview.get(session_id)
-            if cur is not None and str(cur.get("tflite_path") or "") == str(tflite_path) and float(cur.get("tflite_mtime") or 0.0) == mtime:
+            if (
+                cur is not None
+                and str(cur.get("tflite_path") or "") == str(tflite_path)
+                and float(cur.get("tflite_mtime") or 0.0) == mtime
+                and str(cur.get("model_source") or "") == str(model_source)
+            ):
+                cur["stamp"] = stamp
                 return cur
         import tensorflow as tf
 
@@ -10051,12 +11719,25 @@ class RecordController:
         # only the stage image; non-compact callers still get every variant).
         want_roi = bool(view_roi)
         want_orig = bool(view_orig)
+        # Effective Dark/Lum thresholds for THIS frame.  At the defaults
+        # (0/100) the G-mask is an OOD statistic, not a display filter: the
+        # stage shows the true 256-level model input / frame.  The binarized
+        # white mask only appears once the user moves the Dark/Lum sliders.
+        eff_dark = int(bg_dark_thresh) if bg_dark_thresh is not None else 0
+        eff_lum = int(bg_lum_thresh) if bg_lum_thresh is not None else 100
+        thresholds_tuned = eff_dark > 0 or eff_lum != 100
         # ROI ON must show the CROP the model actually classified.  It used
         # to encode masked_preview, which is a full-frame image — so ROI ON
         # and ROI OFF rendered the same picture and the toggle looked dead.
         if want_roi and isinstance(prepared.get("crop_preview"), np.ndarray):
             processed_arr = np.asarray(prepared["crop_preview"])
             processed_variant = "crop"
+        elif (not thresholds_tuned) and isinstance(prepared.get("default"), np.ndarray):
+            # Default thresholds: the REAL 256-level model input (the
+            # contrast-stretched crop the CNN classifies) — not the harsh
+            # binarized G-mask that whites out everything outside the band.
+            processed_arr = np.asarray(prepared["default"])
+            processed_variant = "model_input"
         elif "masked_preview" in prepared:
             processed_arr = np.asarray(prepared["masked_preview"])
             processed_variant = "masked"
@@ -10066,13 +11747,25 @@ class RecordController:
         crop_png = None
         full_png = None
         processed_png = None
-        # ROI view = the threshold-processed crop.
+        # ROI view = the processed crop (256-level model input by default,
+        # threshold mask only when the Dark/Lum sliders are moved).
         if not compact or (want_roi and not want_orig):
             processed_img = _model_input_array_to_preview_image(processed_arr)
             processed_png = encode_preview(processed_img)
-        # Default view = full-frame thresholded preview.
+        # Default view: at default thresholds show the unthresholded
+        # full-frame grayscale (same aspect as the raw frame, so the
+        # normalized ROI overlay still lines up); the thresholded full-frame
+        # preview only once the Dark/Lum sliders are moved.
         if not compact or (not want_roi and not want_orig):
-            if "full_preview" in prepared:
+            if not thresholds_tuned:
+                try:
+                    if isinstance(img, Image.Image):
+                        frame_l = img.convert("L")
+                        frame_l.thumbnail((int(w), int(h)), Image.BILINEAR)
+                        full_png = encode_preview(frame_l)
+                except Exception:
+                    full_png = None
+            if full_png is None and "full_preview" in prepared:
                 full_arr = np.asarray(prepared["full_preview"])
                 full_png = encode_preview(_model_input_array_to_preview_image(full_arr))
         # Orig-only view = the untouched captured frame (encoded once here;
@@ -11165,11 +12858,19 @@ class RecordController:
                 if class_dir.is_dir():
                     total += len(_list_class_image_files(class_dir))
         src = cfg if isinstance(cfg, dict) else {}
+        # 03 TRAIN Advanced Parameters: parsed the same way /train/start
+        # parses them, so the recommendation is computed for the configuration
+        # the user actually selected (and echoed back for the UI).
+        advanced = _train_advanced_params(src)
         train_cfg = TrainConfig(
             batch_size=int(src.get("batch_size") or 16),
             epochs=int(src.get("epochs") or 10),
             validation_split=float(src.get("validation_split") or 0.2),
             learning_rate=float(src.get("learning_rate") or 0.001),
+            conv_profile=advanced["conv_profile"],
+            augment_mode=advanced["augment_mode"],
+            transfer_phases=advanced["transfer_phases"],
+            background_weight=advanced["background_weight"],
         )
         rec_kwargs, reasons = recommend_train_params(total, train_cfg)
         return {
@@ -11179,6 +12880,10 @@ class RecordController:
                 "epochs": int(rec_kwargs["epochs"]),
                 "learning_rate": float(rec_kwargs["learning_rate"]),
                 "validation_split": float(rec_kwargs["validation_split"]),
+                "conv_profile": advanced["conv_profile"],
+                "augment_mode": advanced["augment_mode"],
+                "transfer_phases": advanced["transfer_phases"],
+                "background_weight": advanced["background_weight"],
                 "reasons": {
                     "batch": str(reasons[0]),
                     "epochs": str(reasons[1]),
@@ -11247,6 +12952,10 @@ class RecordController:
                 "metrics": {},
                 "trained": "0",
                 "dataset_dirty_since_train": "0",
+                "max_model_bytes": int(MAX_MCU_MODEL_BYTES),
+                "model_too_large": False,
+                "model_health": "untrained",
+                "health_reason": "",
             }
         # The latest run is the source of the finished KPIs/history/matrix —
         # during a run the live `history` above already has the new epochs.
@@ -11273,6 +12982,13 @@ class RecordController:
                 payload["dataset_dirty_since_train"] = (
                     "1" if self._dataset_dirty_since_train(cfg.dataset_root) else "0"
                 )
+        except Exception:
+            pass
+        # Canonical 04 PREVIEW health — the same helper /project/state uses:
+        # latest trained model vs the 7 MB MCU Flash budget, the
+        # dirty-since-train flag and the current training error.
+        try:
+            payload.update(self._model_health_fields(session_id))
         except Exception:
             pass
         return payload
@@ -11419,6 +13135,10 @@ class RecordController:
             ink_raw = str(cfg_dict.get("ink_polarity") if cfg_dict.get("ink_polarity") is not None else 0).strip().lower()
             ink_polarity = 1 if ink_raw in {"1", "bright", "bright_on_dark", "light", "inverted", "emnist"} else 0
 
+            # 03 TRAIN Advanced Parameters (conv_profile / augment_mode /
+            # transfer_phases / background_weight).
+            advanced = _train_advanced_params(cfg_dict)
+
             cfg = TrainConfig(
                 img_size=int(cfg_dict.get("img_size") or 96),
                 color_mode=color_mode,
@@ -11459,7 +13179,11 @@ class RecordController:
                 ocr_background_enabled=background_enabled,
                 ocr_background_samples=int(cfg_dict.get("ocr_background_samples") or 0),
                 sign_background_replace_ood=sign_background_replace_ood,
-                ocr_transfer_learning=bool(cfg_dict.get("ocr_transfer_learning", True)),
+                ocr_transfer_learning=_is_truthy(
+                    cfg_dict.get("ocr_transfer_learning")
+                    if cfg_dict.get("ocr_transfer_learning") is not None
+                    else cfg_dict.get("transfer_learning", True)
+                ),
                 ocr_pretrain_per_class=int(cfg_dict.get("ocr_pretrain_per_class") or 1200),
                 ocr_pretrain_epochs=int(cfg_dict.get("ocr_pretrain_epochs") or 4),
                 ocr_head_epochs=int(cfg_dict.get("ocr_head_epochs") or 12),
@@ -11467,6 +13191,11 @@ class RecordController:
                 ocr_head_lr=float(cfg_dict.get("ocr_head_lr") or 0.0015),
                 ocr_finetune_lr=float(cfg_dict.get("ocr_finetune_lr") or 0.0002),
                 ocr_unfreeze_blocks=int(cfg_dict.get("ocr_unfreeze_blocks") or 1),
+                # 03 TRAIN Advanced Parameters
+                conv_profile=advanced["conv_profile"],
+                augment_mode=advanced["augment_mode"],
+                transfer_phases=advanced["transfer_phases"],
+                background_weight=advanced["background_weight"],
                 # sign_ocr: the target label the exported device sketch will
                 # verify each slot against.  Recorded in train_config.json so
                 # an export (or a reopened project) can recover what THIS
@@ -11649,12 +13378,25 @@ class RecordController:
                 "latency_ms": float(result.latency_ms or 0.0),
                 "labels": list(result.labels),
                 "dataset_dirty_since_train": False,
+                # When this model was trained — /models/list shows it as
+                # created_at; older records fall back to the .tflite mtime.
+                "created_at": int(time.time()),
             }
             # Atomic write: a torn meta read by a concurrent /preview/predict
             # used to 400 every prediction until the next training.
             latest_tmp = latest.with_suffix(".json.tmp")
             latest_tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             latest_tmp.replace(latest)
+            # A per-run copy of the same record: /models/list reads
+            # val_accuracy / created_at for archived timestamped runs from
+            # it (older runs without it fall back to train_config.json).
+            try:
+                self._atomic_write_text(
+                    Path(result.run_dir) / "tm_train_meta.json",
+                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                )
+            except Exception:
+                pass
             try:
                 self._dataset_dirty_path(sess_cfg.dataset_root).unlink(missing_ok=True)
             except Exception:
@@ -11662,9 +13404,12 @@ class RecordController:
             # Drop the cached preview interpreter AND the deployed-model pin
             # so the very next predict loads the freshly trained model (the
             # pin is re-stamped by the next export — that is its job, not
-            # to shadow every later training).
+            # to shadow every later training).  A /models/select choice made
+            # against the previous models is dropped too — the fresh model
+            # is what PREVIEW should show next.
             with self._lock:
                 self._preview.pop(session_id, None)
+                self._model_selection.pop(session_id, None)
             try:
                 (cfg.dataset_root.parent / "deployed.json").unlink(missing_ok=True)
             except Exception:
@@ -12217,6 +13962,22 @@ class RecordController:
                 if thread is threading.current_thread():
                     self._live_threads.pop(key, None)
 
+    @staticmethod
+    def _device_stream_mode(cfg: SessionConfig) -> str:
+        """The firmware USB stream mode for this session's device source.
+
+        ``rgb`` only for an IMAGE project configured for 3-channel frames —
+        every sketch (TFLite.ino / TFLite_OCR.ino / TFLite_Sign.ino) streams
+        RGB24 behind ``AA 55 AA`` in ``mode rgb``.  Everything else (glyph
+        projects, grayscale image projects) gets ``gray``: the raw library
+        GRAY8 the training cache uses.
+        """
+        project_type = str(getattr(cfg, "project_type", "") or "").strip().lower()
+        channels = int(getattr(cfg, "serial_channels", 1) or 1)
+        if project_type == PROJECT_TYPE_IMAGE and channels == 3:
+            return SERIAL_MODE_RGB
+        return SERIAL_MODE_GRAY
+
     def _live_serial(self, key: str, session_id: str, cfg: SessionConfig, gen: int, stop_evt: threading.Event) -> None:
         if not cfg.serial_port:
             self._live_set(key, error="Serial port is not configured.")
@@ -12247,6 +14008,15 @@ class RecordController:
                         live_state = self._live.get(key)
                         if live_state is not None:
                             live_state["_serial_reader"] = reader
+                    # "Send bit": flip the board from standalone inference
+                    # into USB frame streaming for this session — "mode gray"
+                    # (GRAY8), or "mode rgb" (RGB24) for an RGB image project.
+                    # Best-effort: write_line() is bounded by write_timeout
+                    # and swallows errors, so a missing board never blocks.
+                    try:
+                        reader.send_mode(self._device_stream_mode(cfg))
+                    except Exception:
+                        pass
                 except Exception as e:
                     msg = str(e) or "Unable to open serial device."
                     self._live_set(key, error=msg[:220])
@@ -12258,7 +14028,7 @@ class RecordController:
             try:
                 # Scale timeout with frame size (10 bits/byte at 8N1, ×2.5 margin, floor 1.5 s).
                 frame_bytes = int(cfg.serial_frame_side) * int(cfg.serial_frame_side) * int(cfg.serial_channels)
-                baud = int(cfg.serial_baud) if int(cfg.serial_baud) > 0 else 921600
+                baud = int(cfg.serial_baud) if int(cfg.serial_baud) > 0 else DEFAULT_SERIAL_BAUD
                 xfer_s = frame_bytes * 10.0 / float(baud)
                 timeout = max(1.5, xfer_s * 2.5)
                 raw = reader.read_frame(timeout_s=timeout)

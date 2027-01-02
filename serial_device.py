@@ -12,6 +12,27 @@ import glob
 
 HEADER = bytes([0xAA, 0x55, 0xAA])  # default frame sync header
 DEFAULT_FRAME_SIDE = 96
+# Every ESP32-P4 sketch boots its USB debug/stream port at this rate
+# (kDebugBaud = 921600 in TFLite.ino / TFLite_OCR.ino / TFLite_Sign.ino).
+DEFAULT_BAUD = 921600
+
+# Host → board ASCII mode-switch lines, understood by the firmware's USB
+# Serial command dispatcher in all three sketches (ascii_dispatch).
+#   mode gray   → stream AA 55 AA + GRAY8 frames (raw library gray)
+#   mode rgb    → stream AA 55 AA + RGB24 frames
+#   mode infer  → stop USB streaming, resume standalone inference + S3 UART
+# The leading '\n' ends any partial line the board may have buffered, so the
+# first command after the host opens the port is parsed even mid-garbage.
+MODE_INFER_LINE = "\nmode infer\n"
+MODE_GRAY_LINE = "\nmode gray\n"
+MODE_RGB_LINE = "\nmode rgb\n"
+MODE_RGB = "rgb"
+MODE_GRAY = "gray"
+MODE_INFER = "infer"
+# Upper bound for a host→board ASCII write (pyserial write_timeout).  Keeps
+# "mode gray"/"mode infer" safe when no board is attached or the USB CDC
+# endpoint is not draining — the app must never hang on a serial write.
+MODE_LINE_WRITE_TIMEOUT_S = 0.3
 
 
 @dataclass(frozen=True)
@@ -21,7 +42,7 @@ class SerialPortInfo:
 
 
 class SerialFrameReader:
-    def __init__(self, port: str, baud: int, sync_header: bytes | str | None = None,
+    def __init__(self, port: str, baud: int = DEFAULT_BAUD, sync_header: bytes | str | None = None,
                  frame_side: int = DEFAULT_FRAME_SIDE, channels: int = 1) -> None:
         self._port = port
         self._baud = int(baud)
@@ -44,7 +65,23 @@ class SerialFrameReader:
         except Exception as e:
             raise RuntimeError("pyserial is missing (serial module not available).") from e
 
-        self._ser = serial.Serial(port=self._port, baudrate=self._baud, timeout=0.1)
+        # Build the Serial object WITHOUT the port so the DTR/RTS state can be
+        # set before the port is opened: pyserial applies its stored line
+        # state inside open(), and asserting DTR/RTS there is what can reset
+        # an ESP32 (auto-reset circuit / USB-Serial-JTAG) into the bootloader.
+        # Deasserting both keeps opening the port side-effect free.
+        ser = serial.Serial()
+        ser.port = self._port
+        ser.baudrate = int(self._baud)
+        ser.timeout = 0.1
+        ser.write_timeout = MODE_LINE_WRITE_TIMEOUT_S
+        try:
+            ser.dtr = False
+            ser.rts = False
+        except Exception:
+            pass
+        ser.open()
+        self._ser = ser
         self._buf = bytearray()
         try:
             self._ser.reset_input_buffer()
@@ -52,11 +89,71 @@ class SerialFrameReader:
             pass
 
     def close(self) -> None:
-        if self._ser is not None:
+        ser = self._ser
+        if ser is not None:
+            # Leave the board standalone: before the port goes away, switch
+            # it back to "mode infer" (best-effort, bounded by write_timeout)
+            # so it stops streaming frames into a dead port and resumes
+            # on-board inference + S3 UART TX.
             try:
-                self._ser.close()
+                self.send_mode(MODE_INFER)
+            except Exception:
+                pass
+            try:
+                ser.close()
             finally:
                 self._ser = None
+
+    def write_line(self, line: str, *, timeout_s: float = MODE_LINE_WRITE_TIMEOUT_S) -> bool:
+        """Best-effort host→board ASCII line write.  Never raises.
+
+        A newline is appended when missing and the write is bounded by
+        ``timeout_s`` via pyserial's write_timeout.  Returns False when the
+        port is closed or the write fails / times out (no board attached).
+        """
+        ser = self._ser
+        if ser is None:
+            return False
+        text = str(line or "")
+        if not text:
+            return False
+        if not text.endswith("\n"):
+            text += "\n"
+        try:
+            try:
+                ser.write_timeout = max(0.05, float(timeout_s))
+            except Exception:
+                pass
+            ser.write(text.encode("utf-8"))
+            try:
+                ser.flush()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def send_mode(self, mode: str, *, timeout_s: float = MODE_LINE_WRITE_TIMEOUT_S) -> bool:
+        """Switch the ESP32-P4 USB stream mode: ``infer`` | ``gray`` | ``rgb``.
+
+        ``infer`` stops raw frame streaming and resumes standalone on-board
+        inference (+ S3 UART TX); ``gray`` / ``rgb`` stream ``AA 55 AA`` +
+        GRAY8 / RGB24 frames (the framing this reader expects).
+        """
+        word = str(mode or "").strip().lower()
+        if word in {"infer", "inference"}:
+            line = MODE_INFER_LINE
+        elif word in {"gray", "grey"}:
+            line = MODE_GRAY_LINE
+        elif word == "rgb":
+            line = MODE_RGB_LINE
+        elif word in {"infergray", "infer_gray"}:
+            line = "\nmode infergray\n"
+        elif word:
+            line = f"\nmode {word}\n"
+        else:
+            return False
+        return self.write_line(line, timeout_s=timeout_s)
 
     def read_frame(self, timeout_s: Optional[float] = None) -> bytes:
         if self._ser is None:
@@ -150,7 +247,7 @@ def _fallback_list_serial_ports() -> List[SerialPortInfo]:
 
 def read_frame_png_from_serial(
     port: str,
-    baud: int,
+    baud: int = DEFAULT_BAUD,
     sync_header: bytes | str | None = None,
     timeout_s: Optional[float] = None,
     frame_side: int = DEFAULT_FRAME_SIDE,
